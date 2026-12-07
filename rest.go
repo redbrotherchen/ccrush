@@ -1,0 +1,694 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"ccrush/internal/crushapi"
+)
+
+var startedAt = time.Now()
+
+// ---- 基础 ----
+
+func (a *app) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (a *app) handleInfo(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	_, wsPath, wsErr := a.workspace(ctx)
+	root := wsPath
+	if root == "" {
+		home, _ := os.UserHomeDir()
+		root = home
+	}
+	info := map[string]any{
+		"version":            "crush-webui 0.1",
+		"base_url":           "",
+		"claude_bin":         "crush",
+		"claude_version":     "crush",
+		"projects_root":      filepath.Dir(root),
+		"data_dir":           a.data,
+		"claude_home":        a.data,
+		"settings_file":      a.statePath(),
+		"workspaces_file":    "",
+		"conversations_file": "",
+		"current_workspace":  root,
+		"auth_required":      !a.auth.disabled && !a.auth.check(r),
+		"auth_mode":          authMode(a),
+		"channel":            "tcp",
+		"tcp_listening":      true,
+		"frontend":           true,
+		"max_sessions":       8,
+		"started_at":         startedAt.UTC().Format(time.RFC3339),
+		"claude_installed":   true,
+		"runtime":            "crush",
+	}
+	if wsErr != nil {
+		info["crush_error"] = wsErr.Error()
+	}
+	writeJSON(w, info)
+}
+
+func authMode(a *app) string {
+	if a.auth.disabled {
+		return "none"
+	}
+	return "password"
+}
+
+func (a *app) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, "请求体格式错误", http.StatusBadRequest)
+		return
+	}
+	if a.auth.disabled {
+		writeJSON(w, map[string]any{"token": a.auth.grant()})
+		return
+	}
+	if body.Password != a.state.Password {
+		writeErr(w, "密码不正确", http.StatusUnauthorized)
+		return
+	}
+	tok := a.auth.grant()
+	writeJSON(w, map[string]any{"token": tok, "expires_at": time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339)})
+}
+
+func (a *app) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		a.auth.revoke(strings.TrimPrefix(h, "Bearer "))
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// ---- 设置 ----
+
+func (a *app) handleSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		a.getSettings(w, r)
+	case http.MethodPut, http.MethodPost:
+		a.putSettings(w, r)
+	default:
+		writeErr(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (a *app) getSettings(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	models, err := a.models(ctx)
+	if err != nil {
+		// 前端在 providers 为空时只是「未添加模型」，不阻塞聊天
+		writeJSON(w, map[string]any{
+			"providers":       []any{},
+			"selected":        map[string]string{"provider": "", "model": "", "effort": ""},
+			"permission_mode": "default",
+			"sandbox_enabled": false,
+			"path":            a.statePath(),
+		})
+		return
+	}
+
+	type acc struct {
+		id     string
+		name   string
+		models []string
+		meta   map[string]any
+	}
+	order := []string{}
+	byID := map[string]*acc{}
+	for _, m := range models {
+		accp := byID[m.Provider]
+		if accp == nil {
+			accp = &acc{id: m.Provider, name: m.ProviderName, meta: map[string]any{}}
+			byID[m.Provider] = accp
+			order = append(order, m.Provider)
+		}
+		if accp.name == "" {
+			accp.name = m.Provider
+		}
+		accp.models = append(accp.models, m.ID)
+		spec := map[string]any{"name": modelLabel(m)}
+		if m.ContextWidth > 0 {
+			spec["context_window"] = m.ContextWidth
+		}
+		accp.meta[m.ID] = spec
+	}
+	provs := make([]map[string]any, 0, len(order))
+	for _, id := range order {
+		p := byID[id]
+		provs = append(provs, map[string]any{
+			"id":             p.id,
+			"name":           p.name,
+			"base_url":       "",
+			"api_key_set":    true,
+			"api_key_masked": "",
+			"auth":           "x-api-key",
+			"models_path":    "",
+			"models":         p.models,
+			"model_meta":     p.meta,
+		})
+	}
+	prov, mdl := a.selectedModel(ctx)
+	writeJSON(w, map[string]any{
+		"providers":          provs,
+		"selected":           map[string]string{"provider": prov, "model": mdl, "effort": ""},
+		"permission_mode":    a.permissionMode(ctx),
+		"sandbox_enabled":    false,
+		"auto_compact_window": "",
+		"disable_unknown_model_window": true,
+		"locale":             "zh",
+		"font_size":          14,
+		"idle_minutes":       10,
+		"max_sessions":       8,
+		"title_cadence":      "first-prompt",
+		"path":               a.statePath(),
+	})
+}
+
+func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Selected *struct {
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+			Effort   string `json:"effort"`
+		} `json:"selected"`
+		PermissionMode *string `json:"permission_mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, "请求体格式错误", http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	if body.Selected != nil && body.Selected.Model != "" {
+		wsID, _, err := a.workspace(ctx)
+		if err == nil {
+			prov := body.Selected.Provider
+			if prov == "" {
+				prov = a.providerOf(ctx, body.Selected.Model)
+			}
+			_ = a.crush.SetModel(ctx, wsID, "large", crushapi.ScopeWorkspace,
+				crushapi.SelectedModelInfo{Provider: prov, Model: body.Selected.Model})
+			a.mu.Lock()
+			a.state.SelectedProv, a.state.SelectedModel = prov, body.Selected.Model
+			a.mu.Unlock()
+			a.saveState()
+		}
+	}
+	if body.PermissionMode != nil {
+		_ = a.setPermissionMode(ctx, *body.PermissionMode)
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// ---- 工作区 ----
+
+func (a *app) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	list, err := a.crush.ListWorkspaces(ctx)
+	if err != nil {
+		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	items := make([]map[string]any, 0, len(list))
+	cur := ""
+	for _, ws := range list {
+		if cur == "" {
+			cur = ws.Path
+		}
+		items = append(items, map[string]any{
+			"path":      ws.Path,
+			"name":      filepath.Base(ws.Path),
+			"last_used": time.Now().UTC().Format(time.RFC3339),
+			"exists":    true,
+		})
+	}
+	root := cur
+	if root == "" {
+		home, _ := os.UserHomeDir()
+		root = home
+	}
+	writeJSON(w, map[string]any{"workspaces": items, "current": cur, "root": root})
+}
+
+// handleWorkspaceCurrent 前端切工作区（MVP：单工作区，接受但只做缓存刷新）。
+func (a *app) handleWorkspaceCurrent(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	a.wsAt = time.Time{}
+	a.mu.Unlock()
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// ---- 会话 ----
+
+func toSessionInfo(s crushapi.Session, cwd, prov, mdl, mode string) map[string]any {
+	state := "ready"
+	if s.IsBusy {
+		state = "busy"
+	}
+	return map[string]any{
+		"id":              s.ID,
+		"cwd":             cwd,
+		"state":           state,
+		"provider":        prov,
+		"model":           mdl,
+		"mode":            "standard",
+		"permission_mode": mode,
+		"created_at":      msgTimestamp(s.CreatedAt),
+		"last_active":     msgTimestamp(s.UpdatedAt),
+	}
+}
+
+func (a *app) handleSessions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	wsID, wsPath, err := a.workspace(ctx)
+	if err != nil {
+		writeJSON(w, map[string]any{"sessions": []any{}})
+		return
+	}
+	list, err := a.crush.ListSessions(ctx, wsID)
+	if err != nil {
+		writeJSON(w, map[string]any{"sessions": []any{}})
+		return
+	}
+	prov, mdl := a.selectedModel(ctx)
+	mode := a.permissionMode(ctx)
+	out := make([]map[string]any, 0, len(list))
+	for _, s := range list {
+		out = append(out, toSessionInfo(s, wsPath, prov, mdl, mode))
+	}
+	writeJSON(w, map[string]any{"sessions": out})
+}
+
+func (a *app) handleSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	wsID, wsPath, err := a.workspace(ctx)
+	if err != nil {
+		writeErr(w, err.Error(), http.StatusConflict)
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		var body struct {
+			Cwd      string `json:"cwd"`
+			Resume   string `json:"resume"`
+			Mode     string `json:"mode"`
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Resume != "" {
+			sess, err := a.crush.GetSession(ctx, wsID, body.Resume)
+			if err != nil {
+				writeErr(w, "恢复会话失败："+err.Error(), http.StatusConflict)
+				return
+			}
+			prov, mdl := a.selectedModel(ctx)
+			writeJSON(w, toSessionInfo(sess, wsPath, prov, mdl, a.permissionMode(ctx)))
+			return
+		}
+		sess, err := a.crush.CreateSession(ctx, wsID, "")
+		if err != nil {
+			writeErr(w, "新建会话失败："+err.Error(), http.StatusConflict)
+			return
+		}
+		prov, mdl := a.selectedModel(ctx)
+		a.hub.broadcastSys("conversations.changed", nil)
+		writeJSON(w, toSessionInfo(sess, wsPath, prov, mdl, a.permissionMode(ctx)))
+	case http.MethodDelete:
+		id := r.URL.Query().Get("id")
+		if id == "" {
+			writeErr(w, "缺少 id", http.StatusBadRequest)
+			return
+		}
+		if err := a.crush.DeleteSession(ctx, wsID, id); err != nil {
+			writeErr(w, "删除失败："+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		a.hub.broadcastSys("conversations.changed", nil)
+		writeJSON(w, map[string]any{"ok": true, "id": id})
+	default:
+		writeErr(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// ---- 对话（= crush session） ----
+
+func (a *app) handleConversations(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		a.listConversations(w, r)
+	case http.MethodPatch, http.MethodPost:
+		a.patchConversation(w, r)
+	case http.MethodDelete:
+		a.deleteConversation(w, r)
+	default:
+		writeErr(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (a *app) listConversations(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	wsID, wsPath, err := a.workspace(ctx)
+	if err != nil {
+		writeJSON(w, map[string]any{"conversations": []any{}})
+		return
+	}
+	list, err := a.crush.ListSessions(ctx, wsID)
+	if err != nil {
+		writeJSON(w, map[string]any{"conversations": []any{}})
+		return
+	}
+	prov, mdl := a.selectedModel(ctx)
+	mode := a.permissionMode(ctx)
+	out := make([]map[string]any, 0, len(list))
+	for _, s := range list {
+		title := s.Title
+		if strings.TrimSpace(title) == "" {
+			title = a.deriveTitle(ctx, wsID, s.ID)
+		}
+		state := "ready"
+		if s.IsBusy {
+			state = "busy"
+		}
+		out = append(out, map[string]any{
+			"id":              s.ID,
+			"cwd":             wsPath,
+			"title":           title,
+			"created_at":      msgTimestamp(s.CreatedAt),
+			"last_active":     msgTimestamp(s.UpdatedAt),
+			"last_message_at": msgTimestamp(s.UpdatedAt),
+			"messages":        s.MessageCount,
+			"archived":        false,
+			"pinned":          false,
+			"live":            true,
+			"state":           state,
+			"provider":        prov,
+			"model":           mdl,
+			"mode":            "standard",
+			"permission_mode": mode,
+			"cost":            s.Cost,
+		})
+	}
+	// 按 last_message_at 降序（crush 的 UpdatedAt 已是「最近活动」）
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i]["last_message_at"].(string) > out[j]["last_message_at"].(string)
+	})
+	writeJSON(w, map[string]any{"conversations": out})
+}
+
+// deriveTitle 用第一条用户消息的前几十个字补标题（crush 会话常为空标题）。
+func (a *app) deriveTitle(ctx context.Context, wsID, sid string) string {
+	msgs, err := a.crush.GetSessionMessages(ctx, wsID, sid)
+	if err != nil {
+		return ""
+	}
+	sortMessages(msgs)
+	for _, m := range msgs {
+		if m.Role != "user" {
+			continue
+		}
+		t := strings.TrimSpace(messageText(m))
+		if t == "" {
+			continue
+		}
+		r := []rune(strings.ReplaceAll(t, "\n", " "))
+		if len(r) > 32 {
+			return string(r[:32]) + "…"
+		}
+		return string(r)
+	}
+	return ""
+}
+
+func (a *app) patchConversation(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID             string `json:"id"`
+		Title          *string `json:"title,omitempty"`
+		Archived       *bool   `json:"archived,omitempty"`
+		Pinned         *bool   `json:"pinned,omitempty"`
+		Touch          bool    `json:"touch,omitempty"`
+		Provider       *string `json:"provider,omitempty"`
+		Model          *string `json:"model,omitempty"`
+		PermissionMode *string `json:"permission_mode,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+		writeErr(w, "请求体格式错误", http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	wsID, _, err := a.workspace(ctx)
+	if err != nil {
+		writeErr(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if body.Title != nil {
+		sess, err := a.crush.GetSession(ctx, wsID, body.ID)
+		if err == nil {
+			sess.Title = *body.Title
+			if _, err := a.crush.UpdateSession(ctx, wsID, sess); err != nil {
+				writeErr(w, "改名失败："+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			a.hub.broadcastSys("conversation.title", map[string]string{"id": body.ID, "title": *body.Title})
+		}
+	}
+	if body.Model != nil && *body.Model != "" {
+		prov := ""
+		if body.Provider != nil {
+			prov = *body.Provider
+		}
+		if prov == "" {
+			prov = a.providerOf(ctx, *body.Model)
+		}
+		_ = a.crush.SetModel(ctx, wsID, "large", crushapi.ScopeWorkspace,
+			crushapi.SelectedModelInfo{Provider: prov, Model: *body.Model})
+	}
+	if body.PermissionMode != nil {
+		_ = a.setPermissionMode(ctx, *body.PermissionMode)
+		a.hub.broadcastSys("conversation.mode", map[string]string{"id": body.ID, "permission_mode": *body.PermissionMode})
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (a *app) deleteConversation(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	wsID, _, err := a.workspace(ctx)
+	if err != nil {
+		writeErr(w, err.Error(), http.StatusConflict)
+		return
+	}
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeErr(w, "缺少 id", http.StatusBadRequest)
+		return
+	}
+	if err := a.crush.DeleteSession(ctx, wsID, id); err != nil {
+		writeErr(w, "删除失败："+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	a.hub.broadcastSys("conversations.changed", nil)
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// ---- 转录 ----
+
+func (a *app) handleTranscript(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeErr(w, "缺少 id", http.StatusBadRequest)
+		return
+	}
+	wsID, wsPath, err := a.workspace(ctx)
+	if err != nil {
+		writeJSON(w, map[string]any{"id": id, "lines": []any{}})
+		return
+	}
+	msgs, err := a.crush.GetSessionMessages(ctx, wsID, id)
+	if err != nil {
+		writeJSON(w, map[string]any{"id": id, "lines": []any{}})
+		return
+	}
+	sortMessages(msgs)
+	lines := make([]any, 0, len(msgs))
+	for i, m := range msgs {
+		if line, ok := claudeLine(m, id, wsPath); ok {
+			lines = append(lines, line)
+		}
+		_ = i
+	}
+	writeJSON(w, map[string]any{"id": id, "cwd": wsPath, "lines": lines})
+}
+
+// ---- 文件系统（右栏文件树） ----
+
+func (a *app) workspaceRoot(w http.ResponseWriter, r *http.Request) (string, bool) {
+	_, root, err := a.workspace(r.Context())
+	if err != nil || root == "" {
+		writeErr(w, nzStr(err), http.StatusServiceUnavailable)
+		return "", false
+	}
+	return root, true
+}
+
+func nzStr(err error) string {
+	if err == nil {
+		return "workspace 未就绪"
+	}
+	return err.Error()
+}
+
+// safeJoin 把相对路径限制在 root 之下（拒绝 ../ 逃逸）。
+func safeJoin(root, rel string) (string, bool) {
+	rel = strings.TrimPrefix(rel, "/")
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	cleanRoot := filepath.Clean(root)
+	if full != cleanRoot && !strings.HasPrefix(full, cleanRoot+string(filepath.Separator)) {
+		return "", false
+	}
+	return full, true
+}
+
+func (a *app) handleFsTree(w http.ResponseWriter, r *http.Request) {
+	root, ok := a.workspaceRoot(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	full, ok := safeJoin(root, rel)
+	if !ok {
+		writeErr(w, "路径越界", http.StatusForbidden)
+		return
+	}
+	ents, err := os.ReadDir(full)
+	if err != nil {
+		writeErr(w, "读取目录失败："+err.Error(), http.StatusNotFound)
+		return
+	}
+	hidden := r.URL.Query().Get("hidden") == "1" || r.URL.Query().Get("hidden") == "true"
+	type entry struct {
+		Name string `json:"name"`
+		Path string `json:"path"`
+		Type string `json:"type"`
+		Size int64  `json:"size,omitempty"`
+	}
+	out := make([]entry, 0, len(ents))
+	for _, e := range ents {
+		name := e.Name()
+		if !hidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		kind := "other"
+		var size int64
+		if e.IsDir() {
+			kind = "dir"
+		} else if info, err := e.Info(); err == nil {
+			kind = "file"
+			size = info.Size()
+		}
+		p := path.Join(rel, name)
+		out = append(out, entry{Name: name, Path: p, Type: kind, Size: size})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if (out[i].Type == "dir") != (out[j].Type == "dir") {
+			return out[i].Type == "dir"
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	writeJSON(w, map[string]any{"root": root, "path": rel, "entries": out, "truncated": false})
+}
+
+func (a *app) handleFsFile(w http.ResponseWriter, r *http.Request) {
+	root, ok := a.workspaceRoot(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	full, ok := safeJoin(root, rel)
+	if !ok {
+		writeErr(w, "路径越界", http.StatusForbidden)
+		return
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		writeErr(w, "打开文件失败："+err.Error(), http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	const maxPreview = 1 << 20
+	buf := make([]byte, maxPreview)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		writeErr(w, "读取文件失败："+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	buf = buf[:n]
+	binary := false
+	for _, b := range buf {
+		if b == 0 {
+			binary = true
+			break
+		}
+	}
+	info, _ := f.Stat()
+	var size int64
+	if info != nil {
+		size = info.Size()
+	}
+	content := ""
+	if !binary {
+		content = string(buf)
+	}
+	writeJSON(w, map[string]any{
+		"path":      rel,
+		"size":      size,
+		"binary":    binary,
+		"truncated": size > maxPreview,
+		"content":   content,
+	})
+}
+
+func (a *app) handleFsStat(w http.ResponseWriter, r *http.Request) {
+	root, ok := a.workspaceRoot(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	if rel == "" {
+		writeErr(w, "缺少 path", http.StatusBadRequest)
+		return
+	}
+	full, ok := safeJoin(root, rel)
+	if !ok {
+		writeErr(w, "路径越界", http.StatusForbidden)
+		return
+	}
+	st, err := os.Stat(full)
+	if err != nil {
+		writeErr(w, "文件不存在", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"path":  rel,
+		"dir":   st.IsDir(),
+		"size":  st.Size(),
+		"mtime": st.ModTime().Unix(),
+	})
+}
