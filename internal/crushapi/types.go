@@ -83,6 +83,12 @@ type PermissionRequest struct {
 	Action      string `json:"action"`
 	Params      any    `json:"params"`
 	Path        string `json:"path"`
+	// Danger 非空表示服务端判定这条请求有危险（如 rm -rf），客户端不应
+	// 自动放行，必须由人确认。
+	Danger string `json:"danger,omitempty"`
+	// GrantKey 是会话级授权的细分键（bash 用命令本身，避免一次批准
+	// 把同目录的后续命令全放行）。自动放行/持久授权时原样回传即可。
+	GrantKey string `json:"grant_key,omitempty"`
 }
 
 // PermissionGrant resolves a permission request. Action is one of

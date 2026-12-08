@@ -1,3 +1,17 @@
+# 构建产物 / 运行二进制
 ccrush
-web/
+ccrush.bak-*
+ccrush.bin-bak-*
+
+# 前端备份副本（现役前端是 web/，已纳入版本管理）
+web.new/
+web.bak-*/
+
+# 本地临时脚本与探针
+probe/
+probe2/
+llmfix.py
+
+# 日志与手工备份
 *.log
+*.bak-*

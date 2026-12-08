@@ -219,40 +219,180 @@ func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 
 // ---- 工作区 ----
 
-func (a *app) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+// workspacePayload 返回前端 WorkspacesPayload 需要的三件事：可见工作区、当前
+// 工作区、根目录。crush 没有「工作区重命名/移除」的概念，显示名与隐藏表存在
+// ccrush 自己的 state.json 里（纯视图层，不动真实目录、不影响会话历史）。
+func (a *app) workspacePayload(ctx context.Context) (map[string]any, error) {
 	list, err := a.crush.ListWorkspaces(ctx)
 	if err != nil {
-		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
-		return
+		return nil, err
 	}
-	items := make([]map[string]any, 0, len(list))
-	cur := ""
+
+	a.mu.Lock()
+	hidden := make(map[string]bool, len(a.state.HiddenWorkspaces))
+	for _, p := range a.state.HiddenWorkspaces {
+		hidden[p] = true
+	}
+	want := a.state.WorkspacePath
+	names := a.state.WorkspaceNames
+	a.mu.Unlock()
+
+	visible := make([]crushapi.Workspace, 0, len(list))
 	for _, ws := range list {
-		if cur == "" {
-			cur = ws.Path
+		if !hidden[ws.Path] {
+			visible = append(visible, ws)
+		}
+	}
+	items := make([]map[string]any, 0, len(visible))
+	for _, ws := range visible {
+		name := filepath.Base(ws.Path)
+		if custom := names[ws.Path]; custom != "" {
+			name = custom
 		}
 		items = append(items, map[string]any{
 			"path":      ws.Path,
-			"name":      filepath.Base(ws.Path),
+			"name":      name,
 			"last_used": time.Now().UTC().Format(time.RFC3339),
 			"exists":    true,
 		})
+	}
+
+	cur := ""
+	for _, ws := range visible {
+		if ws.Path == want {
+			cur = want
+			break
+		}
+	}
+	if cur == "" && len(visible) > 0 {
+		cur = firstRealWorkspace(visible).Path
 	}
 	root := cur
 	if root == "" {
 		home, _ := os.UserHomeDir()
 		root = home
 	}
-	writeJSON(w, map[string]any{"workspaces": items, "current": cur, "root": root})
+	return map[string]any{"workspaces": items, "current": cur, "root": root}, nil
 }
 
-// handleWorkspaceCurrent 前端切工作区（MVP：单工作区，接受但只做缓存刷新）。
+func (a *app) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		a.handleWorkspaceDelete(w, r)
+		return
+	}
+	p, err := a.workspacePayload(r.Context())
+	if err != nil {
+		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, p)
+}
+
+// handleWorkspaceCurrent 前端切工作区：把目标 path 记为当前工作区。
+// workspace() 每次按 path 重新解析 id，所以这里只要改 state、清掉进程内缓存即可。
 func (a *app) handleWorkspaceCurrent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, "仅支持 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || body.Path == "" {
+		writeErr(w, "缺少 path", http.StatusBadRequest)
+		return
+	}
+	list, err := a.crush.ListWorkspaces(r.Context())
+	if err != nil {
+		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	found := false
+	for _, ws := range list {
+		if ws.Path == body.Path {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeErr(w, "工作区不存在："+body.Path, http.StatusBadRequest)
+		return
+	}
 	a.mu.Lock()
+	a.state.WorkspacePath = body.Path
 	a.wsAt = time.Time{}
 	a.mu.Unlock()
-	writeJSON(w, map[string]any{"ok": true})
+	a.saveState()
+
+	p, err := a.workspacePayload(r.Context())
+	if err != nil {
+		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, p)
+}
+
+// handleWorkspaceDelete 从列表里隐藏一个工作区（不删磁盘目录、不动会话历史）。
+func (a *app) handleWorkspaceDelete(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query().Get("path")
+	if p == "" {
+		writeErr(w, "缺少 path", http.StatusBadRequest)
+		return
+	}
+	a.mu.Lock()
+	found := false
+	for _, h := range a.state.HiddenWorkspaces {
+		if h == p {
+			found = true
+			break
+		}
+	}
+	if !found {
+		a.state.HiddenWorkspaces = append(a.state.HiddenWorkspaces, p)
+	}
+	if a.state.WorkspacePath == p {
+		a.state.WorkspacePath = ""
+	}
+	a.wsAt = time.Time{}
+	a.mu.Unlock()
+	a.saveState()
+
+	payload, err := a.workspacePayload(r.Context())
+	if err != nil {
+		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, payload)
+}
+
+// handleWorkspaceRename 只改前端显示名，真实目录保持不变。
+func (a *app) handleWorkspaceRename(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || body.Path == "" {
+		writeErr(w, "缺少 path", http.StatusBadRequest)
+		return
+	}
+	a.mu.Lock()
+	if a.state.WorkspaceNames == nil {
+		a.state.WorkspaceNames = map[string]string{}
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		delete(a.state.WorkspaceNames, body.Path)
+	} else {
+		a.state.WorkspaceNames[body.Path] = strings.TrimSpace(body.Name)
+	}
+	a.mu.Unlock()
+	a.saveState()
+
+	payload, err := a.workspacePayload(r.Context())
+	if err != nil {
+		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, payload)
 }
 
 // ---- 会话 ----
@@ -337,11 +477,12 @@ func (a *app) handleSession(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, "缺少 id", http.StatusBadRequest)
 			return
 		}
-		if err := a.crush.DeleteSession(ctx, wsID, id); err != nil {
-			writeErr(w, "删除失败："+err.Error(), http.StatusInternalServerError)
+		// 这是「结束进程」而不是「删除会话」：只取消正在跑的一轮，转录必须保留。
+		// 前端的「删除对话」走的是 DELETE /api/conversations?id=，两条路径不能混。
+		if err := a.crush.CancelSession(ctx, wsID, id); err != nil {
+			writeErr(w, "结束进程失败："+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		a.hub.broadcastSys("conversations.changed", nil)
 		writeJSON(w, map[string]any{"ok": true, "id": id})
 	default:
 		writeErr(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -377,6 +518,10 @@ func (a *app) listConversations(w http.ResponseWriter, r *http.Request) {
 	}
 	prov, mdl := a.selectedModel(ctx)
 	mode := a.permissionMode(ctx)
+	a.mu.Lock()
+	pinned := a.state.PinnedSessions
+	archived := a.state.ArchivedSessions
+	a.mu.Unlock()
 	out := make([]map[string]any, 0, len(list))
 	for _, s := range list {
 		title := s.Title
@@ -387,6 +532,7 @@ func (a *app) listConversations(w http.ResponseWriter, r *http.Request) {
 		if s.IsBusy {
 			state = "busy"
 		}
+		arch := archived[s.ID]
 		out = append(out, map[string]any{
 			"id":              s.ID,
 			"cwd":             wsPath,
@@ -395,9 +541,9 @@ func (a *app) listConversations(w http.ResponseWriter, r *http.Request) {
 			"last_active":     msgTimestamp(s.UpdatedAt),
 			"last_message_at": msgTimestamp(s.UpdatedAt),
 			"messages":        s.MessageCount,
-			"archived":        false,
-			"pinned":          false,
-			"live":            true,
+			"archived":        arch,
+			"pinned":          pinned[s.ID],
+			"live":            !arch,
 			"state":           state,
 			"provider":        prov,
 			"model":           mdl,
@@ -468,6 +614,32 @@ func (a *app) patchConversation(w http.ResponseWriter, r *http.Request) {
 			}
 			a.hub.broadcastSys("conversation.title", map[string]string{"id": body.ID, "title": *body.Title})
 		}
+	}
+	if body.Pinned != nil || body.Archived != nil {
+		a.mu.Lock()
+		if body.Pinned != nil {
+			if a.state.PinnedSessions == nil {
+				a.state.PinnedSessions = map[string]bool{}
+			}
+			if *body.Pinned {
+				a.state.PinnedSessions[body.ID] = true
+			} else {
+				delete(a.state.PinnedSessions, body.ID)
+			}
+		}
+		if body.Archived != nil {
+			if a.state.ArchivedSessions == nil {
+				a.state.ArchivedSessions = map[string]bool{}
+			}
+			if *body.Archived {
+				a.state.ArchivedSessions[body.ID] = true
+			} else {
+				delete(a.state.ArchivedSessions, body.ID)
+			}
+		}
+		a.mu.Unlock()
+		a.saveState()
+		a.hub.broadcastSys("conversations.changed", nil)
 	}
 	if body.Model != nil && *body.Model != "" {
 		prov := ""

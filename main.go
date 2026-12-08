@@ -27,6 +27,8 @@ var (
 	flagWebDir  = flag.String("web", "", "frontend dist directory (default: ./web)")
 	flagDataDir = flag.String("data", "", "data dir (default: ~/.config/ccrush)")
 	flagNoAuth  = flag.Bool("no-auth", false, "disable password auth")
+	flagWorkspace = flag.String("workspace", "",
+		"preferred workspace path on the crush server (default: remember last used, then first non-/tmp one)")
 )
 
 // app 承载全局状态。
@@ -36,6 +38,8 @@ type app struct {
 	data   string
 	auth   *auth
 	hub    *hub
+
+	preferPath string // -workspace 指定的工作区路径（最高优先级）
 
 	mu     sync.Mutex // 保护 ws 缓存 / state / tokens
 	wsID   string
@@ -50,6 +54,16 @@ type stateFile struct {
 	SelectedProv   string `json:"selected_provider,omitempty"`
 	SelectedModel  string `json:"selected_model,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
+	// WorkspacePath 记住上次绑定的工作区路径。crush server 重启会重新生成
+	// workspace id，只有 path 是稳定的，靠它在列表里找回最新的 id。
+	WorkspacePath string `json:"workspace_path,omitempty"`
+	// 下面两项是 ccrush 自己维护的「视图层」信息：crush server 没有对应的
+	// 重命名/移除概念，所以显示名与隐藏列表只存在本地 state.json 里。
+	WorkspaceNames   map[string]string `json:"workspace_names,omitempty"`
+	HiddenWorkspaces []string          `json:"hidden_workspaces,omitempty"`
+	// 会话的置顶/归档同样是视图层偏好：crush 没有这两个字段，只在本地记住。
+	PinnedSessions   map[string]bool `json:"pinned_sessions,omitempty"`
+	ArchivedSessions map[string]bool `json:"archived_sessions,omitempty"`
 }
 
 func main() {
@@ -66,9 +80,10 @@ func main() {
 	}
 
 	a := &app{
-		crush:  crushapi.New(*flagCrush),
-		webDir: *flagWebDir,
-		data:   dataDir,
+		crush:      crushapi.New(*flagCrush),
+		webDir:     *flagWebDir,
+		data:       dataDir,
+		preferPath: *flagWorkspace,
 	}
 	if a.webDir == "" {
 		a.webDir = "web"
@@ -76,6 +91,10 @@ func main() {
 	a.loadState()
 	a.auth = newAuth(a, *flagNoAuth)
 	a.hub = newHub(a)
+	// 后台常驻订阅当前 workspace 的 crush 事件流：只在「有客户端打开会话」
+	// 时订阅的话，permission_request 会落在没人在听的窗口里丢掉——agent
+	// 会一直等审批，前端也不弹卡（看起来像「审批卡不弹/反复弹」）。
+	a.hub.loopSubscribe()
 
 	mux := http.NewServeMux()
 	a.routes(mux)
@@ -194,6 +213,7 @@ func (a *app) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/settings", g(a.handleSettings))
 	mux.HandleFunc("/api/workspaces", g(a.handleWorkspaces))
 	mux.HandleFunc("/api/workspaces/current", g(a.handleWorkspaceCurrent))
+	mux.HandleFunc("/api/workspaces/rename", g(a.handleWorkspaceRename))
 	mux.HandleFunc("/api/sessions", g(a.handleSessions))
 	mux.HandleFunc("/api/session", g(a.handleSession))
 	mux.HandleFunc("/api/session/ensure", g(a.handleSession))

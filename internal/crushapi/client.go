@@ -105,6 +105,12 @@ func (c *Client) CancelSession(ctx context.Context, wsID, sid string) error {
 	return c.do(ctx, http.MethodPost, path, nil, nil, http.StatusOK)
 }
 
+// SummarizeSession 手动压缩会话上下文（对应 crush 的 /summarize）。
+func (c *Client) SummarizeSession(ctx context.Context, wsID, sid string) error {
+	path := "/v1/workspaces/" + wsID + "/agent/sessions/" + sid + "/summarize"
+	return c.do(ctx, http.MethodPost, path, nil, nil, http.StatusOK)
+}
+
 // GrantPermission resolves a pending permission request. The returned
 // bool is the server's `resolved` flag: false means another client
 // already resolved the request, which is not an error.

@@ -1,0 +1,126 @@
+/* ccrush 移动端适配层
+ *
+ * 为什么单独一份文件而不是改 index-<hash>.css：
+ * 打包产物文件名带 hash、服务端对 /assets/* 下发
+ * `Cache-Control: public, max-age=31536000, immutable`，
+ * 原地改内容浏览器永远不会重新拉。新文件名（mobile.css?v=…）
+ * 才能让手机端硬刷新生效。
+ *
+ * 只做「触控/窄屏」适配，不改桌面三栏的任何几何：
+ *  1. 顶栏与消息气泡上的图标按钮点击区放大到 44px（图标本身不变）；
+ *  2. 底部 10px 状态小字放大到 12px；
+ *  3. 授权卡片里的长命令块允许换行，避免右侧被裁掉；
+ *  4. 输入框保证 44px 高、字号 ≥16px（iOS 聚焦不缩放）；
+ *  5. 底部安全区（刘海屏手势条）。
+ */
+
+/* ---- 触控设备 / 窄屏 ---- */
+@media (max-width: 640px), (pointer: coarse) {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  /* 触控去掉 300ms 双击缩放等待 */
+  button,
+  a,
+  [role="button"],
+  summary {
+    touch-action: manipulation;
+  }
+
+  /* 1) 顶栏三个图标按钮：29~30px → 44px 点击区。
+     Tailwind 的 p-1.5 只给了 6px padding，手指很难点准。 */
+  button[aria-label="打开侧栏"],
+  button[aria-label="更多"],
+  button[aria-label="打开右侧栏"] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+  }
+
+  /* 2) 消息气泡上的操作按钮（复制/分叉/重试…）：28px → 40px */
+  button[aria-label*="复制"],
+  button[aria-label*="分叉"],
+  button[aria-label*="重试"],
+  button[aria-label*="重新生成"],
+  button[aria-label*="编辑"],
+  button[aria-label*="删除"] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  /* 3) 侧栏抽屉里的行内小按钮（会话 ⋯、工作区 ⋯ / +）：
+     只抬到 36px，避免把列表行整体撑高。 */
+  aside button {
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  /* 4) 底部状态条 10px 太小：提到 12px（含「待确认」小徽标） */
+  [class*="text-[10px]"] {
+    font-size: 12px !important;
+    line-height: 1.5;
+  }
+
+  /* 4b) 授权卡的「允许 / 编辑后运行 / 拒绝」：29px 高 + 11.5px 字，
+     手机上点不准也不容易看清。父容器是带 border-t border-amber-200/60
+     的那条操作栏，只命中它内部的按钮。 */
+  [class*="border-amber-200/60"] button {
+    min-height: 40px;
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+
+  /* 5) 授权卡片里的命令块：桌面是横向滚动，手机上没有可见滚动条，
+     右侧内容直接被裁 → 手机端改为折行显示，命令全文一眼可见。 */
+  pre.cmd-scroll,
+  pre.cmd-scroll code {
+    white-space: pre-wrap !important;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    overflow-x: hidden;
+  }
+
+  /* 普通代码块保留横向滚动，但加上 iOS 惯性滚动 */
+  pre {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 6) 表格兜底：外层已有 overflow-x-auto，这里确保单元格不被压到
+     逐字断行（表头窄、内容宽时会出现 crush-/confi/g）。 */
+  .prose table,
+  [class*="prose"] table {
+    table-layout: auto;
+  }
+
+  /* 7) 输入框：44px 起步 + 字号 ≥16px（iOS 聚焦自动放大的临界值） */
+  .composer-textarea {
+    min-height: 44px !important;
+    max-height: 40vh;
+    font-size: max(16px, var(--chat-font-size)) !important;
+  }
+
+  /* 8) 底部安全区：手势条 / 刘海屏 */
+  .composer-card {
+    margin-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+/* ---- 超窄屏（≤360px）：底部提示与轮次计数允许换行，不互相挤压 ---- */
+@media (max-width: 380px) {
+  [class*="text-[10px]"] {
+    font-size: 11px !important;
+  }
+
+  .composer-card {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+}
