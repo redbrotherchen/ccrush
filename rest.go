@@ -87,7 +87,7 @@ func (a *app) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := a.auth.grant()
-	writeJSON(w, map[string]any{"token": tok, "expires_at": time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339)})
+	writeJSON(w, map[string]any{"token": tok, "expires_at": time.Now().Add(tokenTTL).UTC().Format(time.RFC3339)})
 }
 
 func (a *app) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -110,81 +110,44 @@ func (a *app) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (a *app) settingsPayload(ctx context.Context, mean *modelsView) map[string]any {
+	// 配置读不到时（crush server 没起来 / 工作区还没挂载）也要给出一份结构
+	// 完整的空壳：前端只在 providers 为空时降级成「还没添加模型」，字段缺失
+	// 会让 normalizeSettings 走的兜底分支散在十几处。
+	providers := []llmProvider{}
+	if mean != nil {
+		providers = mean.providers
+	}
+	sel := map[string]string{"provider": "", "model": "", "effort": ""}
+	if mean != nil {
+		sel["provider"] = mean.selectedProvider
+		sel["model"] = mean.selectedModel
+	}
+	return map[string]any{
+		"providers":                    providers,
+		"selected":                     sel,
+		"permission_mode":              a.permissionMode(ctx),
+		"sandbox_enabled":              false,
+		"auto_compact_window":          "",
+		"disable_unknown_model_window": true,
+		"locale":                       "zh",
+		"font_size":                    14,
+		"idle_minutes":                 10,
+		"max_sessions":                 8,
+		"title_cadence":                "first-prompt",
+		"path":                         a.statePath(),
+	}
+}
+
 func (a *app) getSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	models, err := a.models(ctx)
-	if err != nil {
-		// 前端在 providers 为空时只是「未添加模型」，不阻塞聊天
-		writeJSON(w, map[string]any{
-			"providers":       []any{},
-			"selected":        map[string]string{"provider": "", "model": "", "effort": ""},
-			"permission_mode": "default",
-			"sandbox_enabled": false,
-			"path":            a.statePath(),
-		})
-		return
-	}
-
-	type acc struct {
-		id     string
-		name   string
-		models []string
-		meta   map[string]any
-	}
-	order := []string{}
-	byID := map[string]*acc{}
-	for _, m := range models {
-		accp := byID[m.Provider]
-		if accp == nil {
-			accp = &acc{id: m.Provider, name: m.ProviderName, meta: map[string]any{}}
-			byID[m.Provider] = accp
-			order = append(order, m.Provider)
-		}
-		if accp.name == "" {
-			accp.name = m.Provider
-		}
-		accp.models = append(accp.models, m.ID)
-		spec := map[string]any{"name": modelLabel(m)}
-		if m.ContextWidth > 0 {
-			spec["context_window"] = m.ContextWidth
-		}
-		accp.meta[m.ID] = spec
-	}
-	provs := make([]map[string]any, 0, len(order))
-	for _, id := range order {
-		p := byID[id]
-		provs = append(provs, map[string]any{
-			"id":             p.id,
-			"name":           p.name,
-			"base_url":       "",
-			"api_key_set":    true,
-			"api_key_masked": "",
-			"auth":           "x-api-key",
-			"models_path":    "",
-			"models":         p.models,
-			"model_meta":     p.meta,
-		})
-	}
-	prov, mdl := a.selectedModel(ctx)
-	writeJSON(w, map[string]any{
-		"providers":          provs,
-		"selected":           map[string]string{"provider": prov, "model": mdl, "effort": ""},
-		"permission_mode":    a.permissionMode(ctx),
-		"sandbox_enabled":    false,
-		"auto_compact_window": "",
-		"disable_unknown_model_window": true,
-		"locale":             "zh",
-		"font_size":          14,
-		"idle_minutes":       10,
-		"max_sessions":       8,
-		"title_cadence":      "first-prompt",
-		"path":               a.statePath(),
-	})
+	writeJSON(w, a.settingsPayload(ctx, a.readModelsView(ctx)))
 }
 
 func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Selected *struct {
+		Providers      *[]providerPatch `json:"providers"`
+		Selected       *struct {
 			Provider string `json:"provider"`
 			Model    string `json:"model"`
 			Effort   string `json:"effort"`
@@ -196,6 +159,21 @@ func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+
+	// 提供商表是整体替换语义：前端会把「编辑后的全量数组」交上来。
+	// 只有显式带上这个字段才动配置，只改 permission_mode 的请求不会误清空。
+	if body.Providers != nil {
+		wsID, _, err := a.workspace(ctx)
+		if err != nil {
+			writeErr(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		if err := a.applyProviders(ctx, wsID, *body.Providers); err != nil {
+			writeErr(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
 	if body.Selected != nil && body.Selected.Model != "" {
 		wsID, _, err := a.workspace(ctx)
 		if err == nil {
@@ -205,6 +183,13 @@ func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = a.crush.SetModel(ctx, wsID, "large", crushapi.ScopeWorkspace,
 				crushapi.SelectedModelInfo{Provider: prov, Model: body.Selected.Model})
+			// 必须紧跟一次 agent 重载：config/model 只改配置，coordinator 手里的
+			// 模型实例建好就不再重建。少了这一步 GET /agent 会一直报旧模型，
+			// 直到下一轮 run 或 server 重启——输入框切了模型、发出去还是老模型。
+			if err := a.crush.UpdateAgent(ctx, wsID); err != nil {
+				writeErr(w, "模型已保存，但重载模型失败："+err.Error(), http.StatusBadGateway)
+				return
+			}
 			a.mu.Lock()
 			a.state.SelectedProv, a.state.SelectedModel = prov, body.Selected.Model
 			a.mu.Unlock()
@@ -214,7 +199,9 @@ func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 	if body.PermissionMode != nil {
 		_ = a.setPermissionMode(ctx, *body.PermissionMode)
 	}
-	writeJSON(w, map[string]any{"ok": true})
+	// 保存后回全量设置：前端 saveSettings 拿它直接顶掉 store.settings，
+	// 不回全量的话新加的 provider 要等下一次刷新才出现。
+	writeJSON(w, a.settingsPayload(ctx, a.readModelsView(ctx)))
 }
 
 // ---- 工作区 ----

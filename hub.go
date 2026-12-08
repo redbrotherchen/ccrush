@@ -87,6 +87,9 @@ type sessState struct {
 	busy   bool
 	seeded bool
 	pumped bool
+	// beat 记每个工具上一次心跳里的秒数，用来按秒节流（轮询 700ms 一拍，
+	// 不节流的话同一秒会重发一次）。会话空闲时清空。
+	beat map[string]int
 }
 
 func (h *hub) state(sid string) *sessState {
@@ -103,6 +106,7 @@ func (h *hub) state(sid string) *sessState {
 		sent:   map[string]*msgTrack{},
 		perms:  map[string]crushapi.PermissionRequest{},
 		timers: map[string]*time.Timer{},
+		beat:   map[string]int{},
 	}
 	h.sessions[sid] = st
 	return st
@@ -299,8 +303,70 @@ func (s *sessState) clearAllPerms() {
 	}
 }
 
+// markBusy 把本地状态扳成 busy 并推帧（若本来就 busy 则什么都不做）。
+//
+// 用在「服务端明显还有事在做，但本地已经画成空闲」的场合：新一轮审批弹卡、
+// 别的客户端批准后工具重新跑起来。这些时刻只靠 700ms 轮询兜底，用户会先
+// 看到「已完成」再看到状态跳回运行中。
+func (s *sessState) markBusy() {
+	s.mu.Lock()
+	seq, epoch := s.seq, s.epoch
+	wasBusy := s.busy
+	s.busy = true
+	s.mu.Unlock()
+
+	if wasBusy {
+		return
+	}
+	s.emitNoSeq("session.state", map[string]any{"id": s.sid, "state": "busy"})
+	s.emitNoSeq("session.resync", map[string]any{"seq": seq, "epoch": epoch})
+}
+
+// resyncState 从 crush 拉一次真实忙闲状态，只有和本地缓存不一致时才推帧。
+//
+// 审批相关的几条路径（本端超时、别的客户端批准或拒绝）都可能让本地缓存
+// 落后于服务端：缓存说空闲、服务端还在跑，前端就会画「已完成」横幅和空闲
+// 状态，而工具其实正在执行。所有这类路径统一走这里纠偏，避免各处各拼一套
+// session.state 拼出三个互相矛盾的真相。
+func (s *sessState) resyncState() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	wsID, _, err := s.h.app.workspace(ctx)
+	if err != nil {
+		return
+	}
+	sess, err := s.h.app.crush.GetSession(ctx, wsID, s.sid)
+	if err != nil {
+		log.Printf("resync session %s: %v", s.sid, err)
+		return
+	}
+
+	s.mu.Lock()
+	prev := s.busy
+	s.busy = sess.IsBusy
+	seq, epoch := s.seq, s.epoch
+	s.mu.Unlock()
+
+	if prev == sess.IsBusy {
+		return
+	}
+	if !sess.IsBusy {
+		// 服务端此刻空闲，但那只是工具之间的一瞬（拒绝后 agent 往往还要继续
+		// 想下一步、换个工具重试）。在这里补 result+ready 会让前端立刻画上
+		// 「已完成」，任务其实还在跑——这正是三处状态打架的直接来源。
+		// 真正的终态只认 run_complete。
+		return
+	}
+	// 服务端还在跑：先把状态扳回 busy，再让客户端整份重放转录。只发 state
+	// 不够——前端已经把上一轮当成结束，横幅和输入框都复位了，重放才能把
+	// 正在执行的那一轮重新画出来。
+	s.emitNoSeq("session.state", map[string]any{"id": s.sid, "state": "busy"})
+	s.emitNoSeq("session.resync", map[string]any{"seq": seq, "epoch": epoch})
+}
+
 // expirePerm 处理一条超时未决的审批：回传 deny（agent 收到「权限被拒」
-// 自行决定后续动作），撤掉所有客户端上的卡片，并把会话状态刷新一遍。
+// 自行决定后续动作），撤掉所有客户端上的卡片，再按服务端真实状态纠偏。
 func (s *sessState) expirePerm(id string) {
 	req, ok := s.clearPerm(id)
 	if !ok {
@@ -310,32 +376,34 @@ func (s *sessState) expirePerm(id string) {
 	defer cancel()
 
 	wsID, _, werr := s.h.app.workspace(ctx)
+	resolved := false
 	if werr == nil {
-		if _, err := s.h.app.crush.GrantPermission(ctx, wsID, crushapi.PermissionGrant{
+		var gerr error
+		resolved, gerr = s.h.app.crush.GrantPermission(ctx, wsID, crushapi.PermissionGrant{
 			Permission: req, Action: "deny",
-		}); err != nil {
-			log.Printf("permission timeout deny %s: %v", id, err)
+		})
+		if gerr != nil {
+			log.Printf("permission timeout deny %s: %v", id, gerr)
 		}
 	}
 
+	// 卡片无论如何都要撤：本端已经放弃等这条请求。
 	s.emitNoSeq("permission.resolved", map[string]string{"request_id": id})
-	s.emitNoSeq("error", map[string]string{
-		"message": "审批等待超过 10 分钟，已自动拒绝；agent 会收到 deny 并自行决定结束任务或改用其它工具",
-	})
 
-	if werr != nil {
+	if !resolved {
+		// resolved=false 说明这条审批已经被别的客户端（crush-web、TUI）处理
+		// 掉了，我们的 deny 根本没生效，任务很可能还在跑。这时候既不能说
+		// 「已自动拒绝」，也不能把会话画成空闲，否则用户看到的是「已完成」，
+		// 实际工具还在后台执行。交给 resyncState 按服务端状态纠偏。
+		log.Printf("permission timeout %s: already resolved elsewhere, keep server state", id)
+		s.resyncState()
 		return
 	}
-	if sess, err := s.h.app.crush.GetSession(ctx, wsID, s.sid); err == nil {
-		state := "ready"
-		if sess.IsBusy {
-			state = "busy"
-		}
-		s.mu.Lock()
-		s.busy = sess.IsBusy
-		s.mu.Unlock()
-		s.emitNoSeq("session.state", map[string]any{"id": s.sid, "state": state})
-	}
+
+	s.emitNoSeq("error", map[string]string{
+		"message": fmt.Sprintf("审批等待超过 %s，已自动拒绝；agent 会收到 deny 并自行决定结束任务或改用其它工具", permTimeout),
+	})
+	s.resyncState()
 }
 
 // ---- HTTP 入口 ----
@@ -528,6 +596,12 @@ func (a *app) dispatch(conn *wsConn, kind, text, model, mode, reqID string, allo
 		err := a.crush.SetModel(ctx, wsID, "large", crushapi.ScopeWorkspace, crushapi.SelectedModelInfo{Provider: prov, Model: model})
 		if err != nil {
 			st.emitNoSeq("error", map[string]string{"message": "切换模型失败：" + err.Error()})
+			return
+		}
+		// config/model 只写配置：coordinator 手里的模型实例不会自己跟着换，
+		// 不重载的话 GET /agent 仍旧报旧模型（与 PUT /api/settings 同一处坑）。
+		if err := a.crush.UpdateAgent(ctx, wsID); err != nil {
+			st.emitNoSeq("error", map[string]string{"message": "模型已切换，但重载模型失败：" + err.Error()})
 			return
 		}
 		a.mu.Lock()
@@ -804,6 +878,21 @@ func (s *sessState) tick() {
 	for _, line := range lines {
 		s.emit("cli", line)
 	}
+	// 工具跑着的时候必须**有帧可发**。
+	//
+	// crush 把工具结果写成一条新消息，所以在一次长工具（一个跑满十分钟的 Bash /
+	// 子代理）期间：正文不再增长、没有新消息、忙闲状态也不变——这一轮 tick 什么都
+	// 发不出去。前端那边「最后一条帧」的时间戳就一直停在工具发起的那一刻，界面上
+	// 是「计时器照走、内容一动不动」，左下角还会认真报「上游 754s 没有响应」。
+	// 那是**本服务的沉默**，不是上游的。
+	//
+	// 前端本来就认 `tool_progress`（`applyToolProgress` 只更新卡片上的「运行中 Ns」），
+	// 所以这里只补这一种帧：一条工具进度既证明链路是活的，也是用户想看的进度。
+	// **只在该工具确实还没返回时发**——模型在长考（没有工具在跑）时确实没有上游
+	// 字节，那种沉默该照旧提示。
+	if sess.IsBusy && len(dels) == 0 && len(lines) == 0 {
+		s.emitToolBeat(msgs)
+	}
 	if busyChanged {
 		state := "ready"
 		if sess.IsBusy {
@@ -812,6 +901,63 @@ func (s *sessState) tick() {
 			s.emit("cli", map[string]any{"type": "result", "subtype": "success", "is_error": false})
 		}
 		s.emit("session.state", map[string]any{"id": s.sid, "state": state})
+	}
+}
+
+// beatFrames 按秒节流地算出这一拍要发的 `tool_progress` 帧（纯函数，便于单测）。
+//
+// `beat` 记每个工具上一次发出的秒数；工具返回后它的记录必须清掉，否则同一个 id
+// 复用时会被当成「这一秒已经发过」而静默。
+func beatFrames(beat map[string]int, open []openTool, now int64) []map[string]any {
+	if len(open) == 0 {
+		for id := range beat {
+			delete(beat, id)
+		}
+		return nil
+	}
+	live := make(map[string]bool, len(open))
+	for _, t := range open {
+		live[t.ID] = true
+	}
+	for id := range beat {
+		if !live[id] {
+			delete(beat, id)
+		}
+	}
+	var out []map[string]any
+	for _, t := range open {
+		started := t.StartedAtMs
+		if started <= 0 {
+			started = now
+		}
+		secs := int((now - started) / 1000)
+		if secs < 1 {
+			// 头一秒没什么可说的：卡片刚出现，前端自己知道它是新的。
+			continue
+		}
+		if beat[t.ID] == secs {
+			continue
+		}
+		beat[t.ID] = secs
+		out = append(out, map[string]any{
+			"type":                 "tool_progress",
+			"tool_use_id":          t.ID,
+			"tool_name":            t.Name,
+			"elapsed_time_seconds": secs,
+		})
+	}
+	return out
+}
+
+// emitToolBeat 给每个还没返回的工具发一条 `tool_progress` 心跳。
+func (s *sessState) emitToolBeat(msgs []crushapi.Message) {
+	open := openToolCalls(msgs)
+	now := time.Now().UnixMilli()
+	s.mu.Lock()
+	frames := beatFrames(s.beat, open, now)
+	s.mu.Unlock()
+	for _, f := range frames {
+		s.emit("cli", f)
 	}
 }
 
@@ -912,6 +1058,11 @@ func (h *hub) handleEvent(ev events.Event) {
 		if !ok {
 			st = h.state(req.SessionID)
 		}
+		// 有新的审批请求就说明这一轮没结束。上一轮可能已经推过「已完成」
+		// 横幅和空闲状态（超时自拒、或 run_complete 早到），这里必须先把
+		// 状态扳回 busy，否则卡片弹出来的同时页面还写着「已完成」，用户
+		// 会以为任务已经停了。
+		st.markBusy()
 		st.armPerm(req)
 		st.emit("permission", permissionPayload(req))
 
@@ -929,15 +1080,26 @@ func (h *hub) handleEvent(ev events.Event) {
 		if err := json.Unmarshal(payload, &n); err != nil {
 			return
 		}
+		if !n.Granted && !n.Denied && !n.Cancelled {
+			// crusd 在请求刚创建时也会发一条 granted/denied/cancelled 全 false
+			// 的通知（与 permission_request 谁先到不确定）。把它当成「已被处理」
+			// 会立刻撤掉卡片并停掉超时定时器，导致请求在服务端永远挂着、本端
+			// 却以为没事了。只有三个标志位里有真值才算真的解决。
+			return
+		}
 		st, ok := h.lookup(n.SessionID)
 		if !ok {
 			return
 		}
-		req, ok := st.clearPermByToolCall(n.ToolCallID)
-		if !ok {
-			return
+		if req, found := st.clearPermByToolCall(n.ToolCallID); found {
+			st.emitNoSeq("permission.resolved", map[string]string{"request_id": req.ID})
 		}
-		st.emitNoSeq("permission.resolved", map[string]string{"request_id": req.ID})
+		// 卡片撤掉只是表象，真正要紧的是会话到底还在不在跑。本端超时放弃
+		// 之后别的客户端再批准（或本端还没收到这张卡就被别人处理了）时，
+		// 本地 busy 缓存已经是 false，而工具正在执行——这时必须按服务端
+		// 状态纠偏，否则三条真相各说各话。run_complete 到来前没有别的帧
+		// 会修这个状态。
+		st.resyncState()
 
 	case events.EventQuestionRequest:
 		// crush 的 AskUserQuestion 批处理：ccweb 的问卷面板形状不同，MVP 先

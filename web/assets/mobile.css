@@ -7,11 +7,15 @@
  * 才能让手机端硬刷新生效。
  *
  * 只做「触控/窄屏」适配，不改桌面三栏的任何几何：
- *  1. 顶栏与消息气泡上的图标按钮点击区放大到 44px（图标本身不变）；
+ *  1. 四角按钮（顶栏三颗 + 右下滚动按钮）点击区放大到 48px（图标本身不变）；
+ *     输入栏（添加/权限/模型/发送停止）与审批卡按钮不放大，保持桌面几何；
  *  2. 底部 10px 状态小字放大到 12px；
  *  3. 授权卡片里的长命令块允许换行，避免右侧被裁掉；
  *  4. 输入框保证 44px 高、字号 ≥16px（iOS 聚焦不缩放）；
  *  5. 底部安全区（刘海屏手势条）。
+ *
+ * 配色不在本文件定义：桌面与手机共用 styles.css 的 :root——浅色是 white-light
+ * （米白底 + 纯黑字），深色是 pantera（#201f26 底 + #ecebf0 字）。换主题不用改这里。
  */
 
 /* ---- 触控设备 / 窄屏 ---- */
@@ -29,16 +33,18 @@
     touch-action: manipulation;
   }
 
-  /* 1) 顶栏三个图标按钮：29~30px → 44px 点击区。
-     Tailwind 的 p-1.5 只给了 6px padding，手指很难点准。 */
+  /* 1) 顶栏三颗角落按钮 + 消息区右下角滚动按钮：29~36px → 48px 点击区。
+     Tailwind 的 p-1.5 / h-9 只给了 30~36px，手指点不准。四角按钮统一加大。 */
   button[aria-label="打开侧栏"],
+  button[aria-label="打开右侧栏"],
+  button[aria-label="收起右侧栏"],
   button[aria-label="更多"],
-  button[aria-label="打开右侧栏"] {
+  [class*="bottom-4"][class*="right-4"][class*="rounded-full"] {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 44px;
-    min-height: 44px;
+    min-width: 48px;
+    min-height: 48px;
     padding: 0;
   }
 
@@ -63,17 +69,41 @@
     min-height: 36px;
   }
 
+  /* 3b) 侧栏任务状态点（转圈 / 待审批 / 完成）：只约束状态点自身，**不要**写
+     `aside button > span:first-child`——那条会命中「展开其余 N 个会话」这类
+     按钮的第一个 span（它的第一个 span 就是文字），把文字压成 14px 宽，
+     整句竖排成一条竖线（实测复现过）。状态点外层本来就有
+     `h-[14px] w-[14px] shrink-0`，内联 style 也钉了宽高，这里只需清掉最小宽高。 */
+  aside .state-dot,
+  aside .state-dot-spinner {
+    min-width: 0 !important;
+    min-height: 0 !important;
+    flex: none;
+  }
+
   /* 4) 底部状态条 10px 太小：提到 12px（含「待确认」小徽标） */
   [class*="text-[10px]"] {
     font-size: 12px !important;
     line-height: 1.5;
   }
 
-  /* 4b) 授权卡的「允许 / 编辑后运行 / 拒绝」：29px 高 + 11.5px 字，
-     手机上点不准也不容易看清。父容器是带 border-t border-amber-200/60
-     的那条操作栏，只命中它内部的按钮。 */
+  /* 4a) 审批卡超时保护：卡片整体限高 60dvh，正文可滚、底栏固定（见 PermissionPanel）。
+     360px 宽下底栏四个按钮会换行并把底栏挤出卡片——「允许」一旦点不到，审批 600 秒
+     后自动拒绝、任务白跑。这里把底栏钉在卡片底部，并允许换行而非溢出。 */
+  [class*="border-amber-200/60"],
+  [class*="border-amber-900/40"] {
+    position: sticky;
+    bottom: 0;
+    z-index: 1;
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  /* 4b) 授权卡的「允许 / 编辑后运行 / 拒绝」：**与桌面同一档 36px**，不再单独放大。
+     审批卡是卡片内的局部操作，36px 在手机上已能点准；放大到 48px 会让底栏在
+     360px 宽下换行、把卡片正文挤到看不见，反而更难点。这里只补内边距与字号。 */
   [class*="border-amber-200/60"] button {
-    min-height: 40px;
+    min-height: 36px;
     padding: 8px 14px;
     font-size: 13px;
   }
@@ -111,6 +141,26 @@
   .composer-card {
     margin-bottom: env(safe-area-inset-bottom, 0px);
   }
+
+  /* 9) 输入栏（添加 / 权限模式 / 模型 / 发送停止）保持组件原尺寸，不做放大。
+     教训：这四颗在 390px 宽下是「一个 flex 行 + 一颗 flex-1 的模型菜单」，
+     把它们统一抬到 48px 后，模型菜单被挤成竖排、发送键换行，整行视觉上叠在一起。
+     输入栏是「贴着键盘」的区域，宽度比高度更稀缺——这里只保证不缩小，不放大。 */
+
+  /* 10) 模型 / 推理等级菜单（portal 在 body 上）：选项行抬到 40px 触控高度。
+     菜单本身按锚点定位，高度由组件给的 420px 上限管，这里不动几何。 */
+  [data-dsh-portal] [role="menuitem"],
+  [data-dsh-portal] [role="menuitemradio"] {
+    min-height: 40px;
+  }
+
+  /* 11) 设置抽屉：窄屏导航是横向滚动条，`md:w-34` 那一列不生效。这里保证每个
+     导航项都够大一整块点下去，并且不因为 `overflow-x-auto` 把最后一项「关于」
+     裁到看不见（右侧留一点内边距）。 */
+  nav[class*="overflow-x-auto"] > button {
+    min-height: 40px;
+    flex: none;
+  }
 }
 
 /* ---- 超窄屏（≤360px）：底部提示与轮次计数允许换行，不互相挤压 ---- */
@@ -122,5 +172,14 @@
   .composer-card {
     padding-left: 8px;
     padding-right: 8px;
+  }
+
+  /* 超窄屏：授权卡底栏四个按钮改成两个一行。36px 高是桌面的同一档，
+     两行也只占 78px 左右，不会再挤占卡片正文。 */
+  [class*="border-amber-200/60"] button {
+    flex: 1 1 calc(50% - 6px);
+    padding-left: 10px;
+    padding-right: 10px;
+    font-size: 13px;
   }
 }

@@ -23,6 +23,9 @@ type toolCallData struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Input string `json:"input"`
+	// StartedAtMs 是这次工具调用第一次出现的时刻（Unix 毫秒）。轮询泵要靠它算
+	// 「已经跑了多久」，缺了它只能退到消息的 CreatedAt。
+	StartedAtMs int64 `json:"started_at_ms"`
 }
 type toolResultData struct {
 	ToolCallID string `json:"tool_call_id"`
@@ -218,6 +221,59 @@ func messageFinished(m crushapi.Message) bool {
 		}
 	}
 	return false
+}
+
+// openTool 是一次「已经发起、还没拿到结果」的工具调用。
+type openTool struct {
+	ID          string
+	Name        string
+	StartedAtMs int64
+}
+
+// openToolCalls 找出转录里还没返回结果的工具调用（按发起顺序）。
+//
+// crush 把工具结果写成**一条新的 tool 消息**（见 agent 的 OnToolResult），
+// 不是在 tool_call 上打完成标记，所以「还有没有工具在跑」只能靠两份消息做差集：
+// 收集所有 tool_call 的 id，再减掉所有 tool_result 的 tool_call_id。
+//
+// 这份差集是轮询泵唯一能用的活跃信号——一个跑满十分钟的 Bash 期间，正文与思考
+// 都不再增长、也没有新消息，tick() 什么都发不出来，前端于是冻结在「上游 Ns
+// 没有响应」。
+func openToolCalls(msgs []crushapi.Message) []openTool {
+	answered := map[string]bool{}
+	for _, m := range msgs {
+		for _, p := range m.Parts {
+			if p.Type != "tool_result" {
+				continue
+			}
+			var d toolResultData
+			if json.Unmarshal(p.Data, &d) == nil && d.ToolCallID != "" {
+				answered[d.ToolCallID] = true
+			}
+		}
+	}
+	var out []openTool
+	for _, m := range msgs {
+		for _, p := range m.Parts {
+			if p.Type != "tool_call" {
+				continue
+			}
+			var d toolCallData
+			if json.Unmarshal(p.Data, &d) != nil || d.ID == "" || answered[d.ID] {
+				continue
+			}
+			name := d.Name
+			if name == "" {
+				name = "tool"
+			}
+			started := d.StartedAtMs
+			if started <= 0 {
+				started = m.CreatedAt
+			}
+			out = append(out, openTool{ID: d.ID, Name: name, StartedAtMs: started})
+		}
+	}
+	return out
 }
 
 // toolNames 返回消息里出现的工具名（用于前端预览/统计，可选）。

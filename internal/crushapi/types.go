@@ -180,4 +180,10 @@ type SelectedModelInfo struct {
 
 // Config scope 取值(crush server config.Scope,线上是 int,不是字符串)。
 // ScopeGlobal=0 指向全局配置,ScopeWorkspace=1 指向 .crush/crush.json。
-const ScopeWorkspace = 1
+//
+// 设置页写 provider 一律用 ScopeGlobal:用户期望「改一次所有工作区都生效」,
+// 而 ScopeWorkspace 落到项目内 .crush/crush.json,只有那一个目录看得到。
+const (
+	ScopeGlobal    = 0
+	ScopeWorkspace = 1
+)

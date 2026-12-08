@@ -105,11 +105,54 @@ crush 的 `/v1/.../events` SSE 是"有客户端连着才推送"的。早期版�
 | `write` / `edit` / `multiedit`，无 danger 标记，且路径在工作目录内 | 后台直接 `allow_session`，**不弹卡** |
 | 工作目录外的写、`bash` 等命令 | 正常弹卡 |
 | 用户点「允许」 | 发 `allow_session`（会话级持久授权），同类请求本会话不再逐条问 |
-| 600 秒无人处理 | 自动 `deny`，agent 收到 `User denied permission`，自行决定终止或换工具；同时撤卡并刷新会话状态 |
-| 任意客户端已处理 | `permission_notification` → 广播 `permission.resolved`，所有端同时撤卡，不再堆僵尸卡 |
-| 运行结束（`run_complete`） | 清空该会话全部待审批项 |
+| 600 秒无人处理 | 自动 `deny`，agent 收到 `User denied permission`，自行决定终止或换工具；同时撤卡。crush 服务端**没有**自己的审批超时，不处理就永远挂着，超时完全由 ccrush 的定时器决定 |
+| 任意客户端已处理 | `permission_notification` → 广播 `permission.resolved`，所有端同时撤卡，不再堆僵尸卡；随后按服务端真实忙闲纠偏 |
+| 运行结束（`run_complete`） | 清空该会话全部待审批项。**它是唯一的终态来源**：超时与审批路径都不自己推「已完成」，避免横幅说完成、工具其实还在跑 |
 
 `bash` 故意不做目录自动放行：它带的 `Path` 只是 cwd，放行等于放行任意命令。
+
+## 大模型设置
+
+设置抽屉第五项「大模型」：一条 provider = 一个 **Base URL + API Key + 模型清单**，与 [crush-web](https://github.com/redbrotherchen/crush-web) 的口径一致（provider 数组整体替换）。
+
+| 能力 | 接口 | 说明 |
+| --- | --- | --- |
+| 读配置 | `GET /api/settings` | 直读 `providers` 表，密钥只回 `api_key_set` / `api_key_masked`（尾四位） |
+| 保存 | `PUT /api/settings` | 带 `providers[]` 才动配置；只带 `selected` / `permission_mode` 的请求不会误清空。返回保存后的全量设置 |
+| 拉模型目录 | `POST /api/settings/models` | 入参 `{provider_id}` 或一组临时参数（表单还没保存也能拉）；返回 `{models, endpoint, status, attempts}` |
+| 验证模型 | `POST /api/settings/verify` | 入参 `{provider_id, model}`，按协议发一次 `max_tokens=1` 的对话请求 |
+
+### 为什么写全局配置
+
+provider 一律写 **`ScopeGlobal`**（`~/.local/share/crush/crush.json`）：用户期望"改一次所有工作区都生效"，而 `ScopeWorkspace` 落到项目内 `.crush/crush.json`，只有那一个目录看得到。
+
+写盘顺序固定：先 `providers.<id>.{name,base_url,type,discover_models,models}`（按 key 排序），再 `config/provider-key` 写密钥，最后 `agent/update` 让 coordinator 重建模型实例。密钥必须后写——`config/provider-key` 只认已存在的 id，新 id 先调它是 500 `not found in known providers`。
+
+> **`crushrc` 会覆盖手改的配置**：`~/.config/crush/crushrc` 在每次 `crush server` 启动时执行 `provider add` / `model add`，所以设置页里的改动在**当前进程内**生效，server 重启后会被 crushrc 重新断言一遍。想让改动长期有效，要同步改 crushrc 或删掉其中对应的 `provider add`。
+
+### 协议：completions / messages / responses
+
+crush 支持三种线上协议（ccweb 的 claude CLI 只有 Messages，所以那边没有这一项）：
+
+| 值 | 端点 | 密钥头 |
+| --- | --- | --- |
+| `completions`（默认） | `{base}/chat/completions` | `Authorization: Bearer` |
+| `messages` | `{base}/v1/messages` | `x-api-key`；密钥以 `Bearer ` 开头时改走 `Authorization` |
+| `responses` | `{base}/responses` | `Authorization: Bearer` |
+
+DeepSeek / 千问 / 各类中转选 `completions`；只有端点明确写着 Anthropic 兼容才选 `messages`。选错的表现是对话**整场 404**。界面上协议与认证方式联动：切到 OpenAI 兼容协议会把认证方式一并改成 Bearer。
+
+两层容易踩的坑：
+
+- **没有模型的 provider 会被 crush 静默丢弃**（`load.go`: "Skipping custom provider because the provider has no models"），所以保存时直接拒绝零模型的 provider，而不是假装成功。
+- **`discover_models` 恒写 `false`**：否则 crush 会把网关的完整模型目录塞进模型菜单，和用户挑好的清单混在一起。
+
+### 输入框下方的模型切换
+
+聊天输入框下方的模型菜单（`ModelMenu`）读的就是 `GET /api/settings` 的 `providers[].models` + `model_meta`。切换分两种：
+
+- **新对话页**：写全局 `selected`，下一次新建按它起
+- **已有对话**：只改这一条（`PATCH /api/conversations`）；同提供商的热切换发 `{kind:"model", model}`，跨提供商或容量/档位变了则按同一 id 重开
 
 ## 移动端适配
 
@@ -152,6 +195,7 @@ WantedBy=default.target
 ## 已知限制
 
 - crush 的 `/permissions/skip` 端点不存在（服务端 404），ccrush 读取权限模式时会报错；不影响审批功能，前端按默认值处理。
-- 前端是 ccweb 的构建产物，未改源码；所有适配都在 `web/assets/mobile.css` 与 `web/index.html` 的引入行。
+- 前端已从 ccweb 源码（`src/claudecode-webui/frontend`）重新构建，ccrush 的适配（去掉 Claude-CLI-only 入口、设置抽屉加「大模型」页、provider 协议项）直接改在源码里。移动端适配层仍单独一份 `web/assets/mobile.css` + `index.html` 的 `?v=` 引入行，替换 `web/` 时要一起带上。
+- 设置页写 provider 走全局配置（`ScopeGlobal`），但 `~/.config/crush/crushrc` 会在每次 `crush server` 启动时重新 `provider add` / `model add`，覆盖同名 provider 的手改结果。见「大模型设置」。
 - 只实现 ccweb 契约的一个子集，未实现的端点统一返回 501（`/api/attachments`、`/api/fs/download` 等）。
 - token 存内存：重启进程 = 所有客户端需重新登录。

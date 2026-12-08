@@ -64,6 +64,12 @@ type stateFile struct {
 	// 会话的置顶/归档同样是视图层偏好：crush 没有这两个字段，只在本地记住。
 	PinnedSessions   map[string]bool `json:"pinned_sessions,omitempty"`
 	ArchivedSessions map[string]bool `json:"archived_sessions,omitempty"`
+	// AccessTokens 是**已经发出去的登录令牌**（令牌 → 过期时刻，RFC3339）。
+	//
+	// 早先只放在内存里，重启一次服务就把所有人踢回登录页：用户每次升级/重启
+	// 都得先退出再重新登录，否则界面停在鉴权页、看起来像「Cookie 过期」。
+	// 落到 state.json（0600）之后，登录一次能一直用到过期。
+	AccessTokens map[string]string `json:"access_tokens,omitempty"`
 }
 
 func main() {
@@ -131,6 +137,13 @@ func (a *app) saveState() {
 
 // ---- 认证：密码换令牌（ccweb TokenGate 契约） ----
 
+// tokenTTL 是一个登录令牌的有效期。
+//
+// 用户的原话是「登录一次管 48 小时或者 7 天」：这里按 7 天给，并且**跨重启保留**
+// （见 `AccessTokens`）。早先令牌只在内存里、重启即失效，于是每次升级都要先退出
+// 再登录，看起来就像「Cookie 过期了」。
+const tokenTTL = 7 * 24 * time.Hour
+
 type auth struct {
 	app      *app
 	disabled bool
@@ -146,6 +159,22 @@ func newAuth(a *app, disabled bool) *auth {
 		a.state.Password = randHex(8) // 16 位
 		a.saveState()
 		log.Printf("generated access password: %s (see %s)", a.state.Password, a.statePath())
+	}
+	// 把上次落盘的令牌装回内存：重启不该让所有浏览器掉回登录页。
+	// 顺手丢掉已经过期的，别让 state.json 一直长。
+	now := time.Now()
+	dirty := false
+	for tok, raw := range a.state.AccessTokens {
+		exp, err := time.Parse(time.RFC3339, raw)
+		if err != nil || !now.Before(exp) {
+			delete(a.state.AccessTokens, tok)
+			dirty = true
+			continue
+		}
+		au.tokens[tok] = exp
+	}
+	if dirty {
+		a.saveState()
 	}
 	return au
 }
@@ -172,23 +201,31 @@ func (au *auth) check(r *http.Request) bool {
 		return false
 	}
 	au.app.mu.Lock()
-	defer au.app.mu.Unlock()
 	exp, ok := au.tokens[tok]
+	au.app.mu.Unlock()
 	return ok && time.Now().Before(exp)
 }
 
 func (au *auth) grant() string {
 	tok := randHex(16)
+	exp := time.Now().Add(tokenTTL)
 	au.app.mu.Lock()
-	au.tokens[tok] = time.Now().Add(7 * 24 * time.Hour)
+	au.tokens[tok] = exp
+	if au.app.state.AccessTokens == nil {
+		au.app.state.AccessTokens = map[string]string{}
+	}
+	au.app.state.AccessTokens[tok] = exp.UTC().Format(time.RFC3339)
 	au.app.mu.Unlock()
+	au.app.saveState()
 	return tok
 }
 
 func (au *auth) revoke(tok string) {
 	au.app.mu.Lock()
 	delete(au.tokens, tok)
+	delete(au.app.state.AccessTokens, tok)
 	au.app.mu.Unlock()
+	au.app.saveState()
 }
 
 func (a *app) guard(h http.HandlerFunc) http.HandlerFunc {
@@ -211,6 +248,9 @@ func (a *app) routes(mux *http.ServeMux) {
 
 	g := a.guard
 	mux.HandleFunc("/api/settings", g(a.handleSettings))
+	// 大模型设置：拉目录 / 验证模型（表单未保存时也能用，见 settings_llm.go）
+	mux.HandleFunc("/api/settings/models", g(a.handleSettingsModels))
+	mux.HandleFunc("/api/settings/verify", g(a.handleSettingsVerify))
 	mux.HandleFunc("/api/workspaces", g(a.handleWorkspaces))
 	mux.HandleFunc("/api/workspaces/current", g(a.handleWorkspaceCurrent))
 	mux.HandleFunc("/api/workspaces/rename", g(a.handleWorkspaceRename))
@@ -230,7 +270,7 @@ func (a *app) routes(mux *http.ServeMux) {
 
 	// 未实现但前端可容忍的接口：503 + 中文提示（前端会静默/局部降级）
 	for _, p := range []string{
-		"/api/claude/status", "/api/sandbox", "/api/settings/models",
+		"/api/claude/status", "/api/sandbox",
 		"/api/attachments", "/api/history/rows", "/api/history/subagent-usage",
 		"/api/history/export", "/api/history/preview", "/api/history/goal-tail",
 		"/api/fs/search", "/api/fs/complete", "/api/fs/raw", "/api/fs/blob",
