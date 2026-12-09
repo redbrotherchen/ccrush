@@ -1,8 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"ccrush/internal/crushapi"
 )
 
 func TestModelConfigFromSpecKeepsThinking(t *testing.T) {
@@ -45,5 +51,74 @@ func TestParseLLMProvidersDedupesModels(t *testing.T) {
 	}
 	if p.APIKeyMask != "****7890" {
 		t.Fatalf("bad mask %s", p.APIKeyMask)
+	}
+}
+
+// ensureAgentApplied 的核心契约：全新工作区（没有 agent）时 update 会 500
+// `agent configuration is missing`，这时必须自动 init 再 update 一次，
+// 而不是把「保存配置失败」甩给用户——配置其实早就落盘了。
+func TestEnsureAgentAppliedInitializesMissingAgent(t *testing.T) {
+	var order []string
+	initialized := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/workspaces/ws1/agent/update":
+			order = append(order, "update")
+			if !initialized {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"agent configuration is missing"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case "/v1/workspaces/ws1/agent/init":
+			order = append(order, "init")
+			initialized = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := &app{crush: crushapi.New(srv.URL)}
+	if err := a.ensureAgentApplied(context.Background(), "ws1", "重载模型"); err != nil {
+		t.Fatalf("ensureAgentApplied() error = %v", err)
+	}
+	want := []string{"update", "init", "update"}
+	if len(order) != len(want) {
+		t.Fatalf("call order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("call order = %v, want %v", order, want)
+		}
+	}
+}
+
+// 其它错误不该被 init 掩盖：init 修不了鉴权错、磁盘错，硬试只会多一次无谓调用。
+func TestEnsureAgentAppliedDoesNotInitOnOtherErrors(t *testing.T) {
+	var initCalled bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/workspaces/ws1/agent/init" {
+			initCalled = true
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"boom"}`))
+	}))
+	defer srv.Close()
+
+	a := &app{crush: crushapi.New(srv.URL)}
+	err := a.ensureAgentApplied(context.Background(), "ws1", "重载模型")
+	if err == nil {
+		t.Fatal("want error, got nil")
+	}
+	if initCalled {
+		t.Fatal("init must not be called for unrelated errors")
+	}
+	if !strings.Contains(err.Error(), "重载模型失败") {
+		t.Fatalf("error should carry the label, got %q", err)
 	}
 }

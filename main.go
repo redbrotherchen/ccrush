@@ -22,11 +22,11 @@ import (
 )
 
 var (
-	flagBind    = flag.String("bind", "127.0.0.1:8090", "listen address")
-	flagCrush   = flag.String("crush-url", "http://127.0.0.1:18730", "crush server base URL")
-	flagWebDir  = flag.String("web", "", "frontend dist directory (default: ./web)")
-	flagDataDir = flag.String("data", "", "data dir (default: ~/.config/ccrush)")
-	flagNoAuth  = flag.Bool("no-auth", false, "disable password auth")
+	flagBind      = flag.String("bind", "127.0.0.1:8090", "listen address")
+	flagCrush     = flag.String("crush-url", "http://127.0.0.1:18730", "crush server base URL")
+	flagWebDir    = flag.String("web", "", "frontend dist directory (default: ./web)")
+	flagDataDir   = flag.String("data", "", "data dir (default: ~/.config/ccrush)")
+	flagNoAuth    = flag.Bool("no-auth", false, "disable password auth")
 	flagWorkspace = flag.String("workspace", "",
 		"preferred workspace path on the crush server (default: remember last used, then first non-/tmp one)")
 )
@@ -57,6 +57,14 @@ type stateFile struct {
 	// WorkspacePath 记住上次绑定的工作区路径。crush server 重启会重新生成
 	// workspace id，只有 path 是稳定的，靠它在列表里找回最新的 id。
 	WorkspacePath string `json:"workspace_path,omitempty"`
+	// AuthorizedDirs 是用户授权过的全部目录，**这份清单才是权威**。
+	//
+	// 为什么必须落盘：crush server 的工作区注册表在它自己的进程里，重启即空
+	// （claim 是「客户端持有」的语义，客户端不回来就没有人替它登记）。早先这份
+	// 清单只活在 crush 的内存里，生命周期脚本又只重新 claim 一个默认目录，于是
+	// 用户添加的目录在升级/重载后无声消失——表面看像「授权丢了」。
+	// 现在由 ccrush 自己记住清单，启动与每次 crush 重载后逐条重新 claim。
+	AuthorizedDirs []string `json:"authorized_dirs,omitempty"`
 	// 下面两项是 ccrush 自己维护的「视图层」信息：crush server 没有对应的
 	// 重命名/移除概念，所以显示名与隐藏列表只存在本地 state.json 里。
 	WorkspaceNames   map[string]string `json:"workspace_names,omitempty"`
@@ -101,6 +109,10 @@ func main() {
 	// 时订阅的话，permission_request 会落在没人在听的窗口里丢掉——agent
 	// 会一直等审批，前端也不弹卡（看起来像「审批卡不弹/反复弹」）。
 	a.hub.loopSubscribe()
+	// 把用户授权过的目录重新 claim 回来，再做低频兜底：crush 的工作区注册表
+	// 在它自己的进程里，崩溃/重载/升级后都是空的，而清单在 state.json 里。
+	// 这件事以前由 cmd/main 的 shell 钩子做，但它只知道一个默认路径。
+	a.loopReclaim()
 
 	mux := http.NewServeMux()
 	a.routes(mux)
@@ -266,6 +278,23 @@ func (a *app) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/skills", g(a.handleSkillsList))
 	mux.HandleFunc("/api/skills/doc", g(a.handleSkillDoc))
 	mux.HandleFunc("/api/skills/import", g(a.handleSkillImport))
+	// 授权目录：目录浏览器 / 可写性探测 / 新建 / 撤销（见 fs_dirs_api.go）
+	mux.HandleFunc("/api/dirs", g(a.handleDirs))
+	mux.HandleFunc("/api/dirs/remove", g(a.handleDirsRemove))
+	mux.HandleFunc("/api/fs/list", g(a.handleFsList))
+	mux.HandleFunc("/api/fs/mkdir", g(a.handleFsMkdir))
+	mux.HandleFunc("/api/fs/access", g(a.handleFsAccess))
+	// 服务管理：status|logs|start|stop|restart|reload（见 service_api.go）
+	mux.HandleFunc("/api/service/", g(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/service/status":
+			a.handleServiceStatus(w, r)
+		case r.URL.Path == "/api/service/logs":
+			a.handleServiceLogs(w, r)
+		default:
+			a.handleServiceAction(w, r)
+		}
+	}))
 	mux.HandleFunc("/ws", g(a.handleWS))
 
 	// 未实现但前端可容忍的接口：503 + 中文提示（前端会静默/局部降级）
@@ -274,8 +303,7 @@ func (a *app) routes(mux *http.ServeMux) {
 		"/api/attachments", "/api/history/rows", "/api/history/subagent-usage",
 		"/api/history/export", "/api/history/preview", "/api/history/goal-tail",
 		"/api/fs/search", "/api/fs/complete", "/api/fs/raw", "/api/fs/blob",
-		"/api/fs/download", "/api/fs/list", "/api/fs/host-file", "/api/fs/mkdir",
-		"/api/fs/access", "/api/dirs", "/api/dirs/remove", "/api/projects",
+		"/api/fs/download", "/api/fs/host-file", "/api/projects",
 	} {
 		p := p
 		mux.HandleFunc(p, g(func(w http.ResponseWriter, r *http.Request) {

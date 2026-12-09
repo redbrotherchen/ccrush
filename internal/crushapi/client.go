@@ -57,6 +57,42 @@ func (c *Client) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
 	return workspaces, nil
 }
 
+// CreateWorkspace claims a directory as a workspace on the crush server and
+// returns it.
+//
+// The registry lives in the crush server process and is keyed by client_id:
+// a claim is released when its client goes away, so after a server restart
+// the list is empty until someone claims again. It is NOT persisted in the
+// SQLite database (there is no workspaces table) -- do not assume a restart
+// preserves it. Claiming is idempotent by path.
+//
+// clientID must be a real UUID — crush rejects short strings such as
+// "ccrush-pkg" with `invalid client_id: invalid UUID length`. Claiming is
+// idempotent by path, so calling it again for a directory that is already
+// registered is safe.
+func (c *Client) CreateWorkspace(ctx context.Context, path, clientID string) (Workspace, error) {
+	var ws Workspace
+	body := struct {
+		Path     string `json:"path"`
+		ClientID string `json:"client_id"`
+	}{Path: path, ClientID: clientID}
+	if err := c.do(ctx, http.MethodPost, "/v1/workspaces", body, &ws, http.StatusOK); err != nil {
+		return Workspace{}, err
+	}
+	return ws, nil
+}
+
+// RemoveWorkspace releases this client's claim on the workspace.
+// It does not touch the directory or the session transcript stored under
+// <path>/.crush/crush.db.
+//
+// clientID is mandatory here: unlike CreateWorkspace it travels in the query
+// string, and omitting it makes crush answer 400 `client_id is required`.
+func (c *Client) RemoveWorkspace(ctx context.Context, wsID, clientID string) error {
+	path := "/v1/workspaces/" + wsID + "?client_id=" + url.QueryEscape(clientID)
+	return c.do(ctx, http.MethodDelete, path, nil, nil, http.StatusOK)
+}
+
 // CreateSession creates a new session with the given title in the
 // workspace and returns it.
 func (c *Client) CreateSession(ctx context.Context, wsID, title string) (Session, error) {
@@ -203,10 +239,22 @@ func (c *Client) SetModel(ctx context.Context, wsID, modelType string, scope int
 	return c.do(ctx, http.MethodPost, "/v1/workspaces/"+wsID+"/config/model", body, nil, http.StatusOK)
 }
 
+// InitAgent 在工作区里创建 agent（`POST /v1/workspaces/{id}/agent/init`）。
+//
+// 这是「添加模型后保存」绕不开的一步：全新认领的工作区还没有 agent，
+// 此时 UpdateAgent 会 500 `agent configuration is missing`——不是配置没存，
+// 而是根本没有可重载的 agent。TUI 在首次进入工作区时做的就是 init。
+func (c *Client) InitAgent(ctx context.Context, wsID string) error {
+	return c.do(ctx, http.MethodPost, "/v1/workspaces/"+wsID+"/agent/init", nil, nil, http.StatusOK)
+}
+
 // UpdateAgent triggers an agent model reload on the server. The TUI calls
 // this right after SetModel so the coordinator picks up the new config
 // immediately; without it GET /agent keeps returning the previous model
 // until the next run rebuilds models.
+//
+// 前置条件：agent 已经 init 过。没 init 就调会 500
+// `agent configuration is missing`，所以调用方要先用 ensureAgent。
 func (c *Client) UpdateAgent(ctx context.Context, wsID string) error {
 	return c.do(ctx, http.MethodPost, "/v1/workspaces/"+wsID+"/agent/update", nil, nil, http.StatusOK)
 }

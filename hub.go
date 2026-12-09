@@ -177,8 +177,8 @@ var permTimeout = func() time.Duration {
 // 文件读写类：Path 已经指到要动的目录，工作目录内的改动本来就是
 // 用户点开发的那个目录，不该再让人点一次。
 var autoApproveTools = map[string]bool{
-	"write":    true,
-	"edit":     true,
+	"write":     true,
+	"edit":      true,
 	"multiedit": true,
 }
 
@@ -600,8 +600,9 @@ func (a *app) dispatch(conn *wsConn, kind, text, model, mode, reqID string, allo
 		}
 		// config/model 只写配置：coordinator 手里的模型实例不会自己跟着换，
 		// 不重载的话 GET /agent 仍旧报旧模型（与 PUT /api/settings 同一处坑）。
-		if err := a.crush.UpdateAgent(ctx, wsID); err != nil {
-			st.emitNoSeq("error", map[string]string{"message": "模型已切换，但重载模型失败：" + err.Error()})
+		// 全新工作区还没有 agent，ensureAgentApplied 会先 init 再重载。
+		if err := a.ensureAgentApplied(ctx, wsID, "重载模型"); err != nil {
+			st.emitNoSeq("error", map[string]string{"message": "模型已切换，但" + err.Error()})
 			return
 		}
 		a.mu.Lock()
@@ -693,11 +694,11 @@ func (s *sessState) sendSnapshot(c *wsConn) {
 	s.mu.Unlock()
 
 	init := map[string]any{
-		"claude_code_version":    "crush",
+		"claude_code_version":     "crush",
 		"current_permission_mode": mode,
-		"commands":               []any{},
-		"output_style":           "",
-		"models":                 []any{},
+		"commands":                []any{},
+		"output_style":            "",
+		"models":                  []any{},
 	}
 	if prov != "" && mdl != "" {
 		init["models"] = []map[string]any{{"value": prov + "/" + mdl, "displayName": mdl}}

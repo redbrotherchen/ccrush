@@ -146,8 +146,8 @@ func (a *app) getSettings(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Providers      *[]providerPatch `json:"providers"`
-		Selected       *struct {
+		Providers *[]providerPatch `json:"providers"`
+		Selected  *struct {
 			Provider string `json:"provider"`
 			Model    string `json:"model"`
 			Effort   string `json:"effort"`
@@ -186,8 +186,9 @@ func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 			// 必须紧跟一次 agent 重载：config/model 只改配置，coordinator 手里的
 			// 模型实例建好就不再重建。少了这一步 GET /agent 会一直报旧模型，
 			// 直到下一轮 run 或 server 重启——输入框切了模型、发出去还是老模型。
-			if err := a.crush.UpdateAgent(ctx, wsID); err != nil {
-				writeErr(w, "模型已保存，但重载模型失败："+err.Error(), http.StatusBadGateway)
+			// 全新工作区还没有 agent，ensureAgentApplied 会先 init 再重载。
+			if err := a.ensureAgentApplied(ctx, wsID, "重载模型"); err != nil {
+				writeErr(w, "模型已保存，但"+err.Error(), http.StatusBadGateway)
 				return
 			}
 			a.mu.Lock()
@@ -263,10 +264,93 @@ func (a *app) workspacePayload(ctx context.Context) (map[string]any, error) {
 }
 
 func (a *app) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodDelete {
+	switch r.Method {
+	case http.MethodDelete:
 		a.handleWorkspaceDelete(w, r)
 		return
+	case http.MethodPost:
+		a.handleWorkspaceAdd(w, r)
+		return
 	}
+	p, err := a.workspacePayload(r.Context())
+	if err != nil {
+		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, p)
+}
+
+// handleWorkspaceAdd 登记一个新工作区（前端「添加授权目录」的提交动作）。
+//
+// crush 的工作区注册项是「客户端持有」的：`--cwd` 不会自动认领，crush 重启后
+// 注册表就空了，必须由某个客户端显式 `POST /v1/workspaces` 重新 claim。所以
+// 「添加一个目录」唯一的做法就是当场 claim 下来，并把它记进 state.json 的
+// AuthorizedDirs--重启后由 ccrush 拿这份清单逐条重登（见 workspace_claim.go）。
+//
+// claim 按 path 幂等：重复添加同一个目录拿到的是同一个 workspace id，安全。
+func (a *app) handleWorkspaceAdd(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+		// KeepCurrent 让「登记」与「切过去」分开：侧栏的「添加授权目录」是加完就进
+		// 那个目录（切换是对的），而设置页授权的语义只是「把这个目录授权给应用」，
+		// 不该把用户正在看的对话换掉。
+		KeepCurrent bool `json:"keep_current"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		writeErr(w, "请求体解析失败："+err.Error(), http.StatusBadRequest)
+		return
+	}
+	path := filepath.Clean(strings.TrimSpace(body.Path))
+	if !filepath.IsAbs(path) {
+		writeErr(w, "path 必须是绝对路径", http.StatusBadRequest)
+		return
+	}
+	// 目录必须真实存在且是目录：claim 一个不存在的路径会让 crush 建出空工作区，
+	// 后续所有会话都在一个不存在的 cwd 里跑。
+	st, err := os.Stat(path)
+	if err != nil {
+		writeErr(w, "目录不存在或不可访问："+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !st.IsDir() {
+		writeErr(w, "不是目录："+path, http.StatusBadRequest)
+		return
+	}
+	if _, err := a.crush.CreateWorkspace(r.Context(), path, claimClientID); err != nil {
+		// 最常见的失败是权限：crush 会在目标目录下建自己的 `.crush` 数据目录，
+		// 应用用户写不进这个目录时系统直接拒掉，原样透传就是一串英文 mkdir 报错
+		// （用户只看到「添加授权目录失败」）。这种情况给出可操作的话。
+		if checkWritable(path) != nil {
+			writeErr(w, "这个目录应用用户不可写，不能作为工作区：请先由飞牛授权该目录（或选一个应用可写的子目录，例如 deepseek 下的目录）", http.StatusBadRequest)
+			return
+		}
+		writeErr(w, "添加工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	// claim 成功才记进授权清单：这份清单是「crush 重启后要重新 claim 谁」的
+	// 唯一依据，多记一个不存在的目录只会让重启时多一条失败日志。
+	a.rememberAuthorizedDir(path)
+
+	a.mu.Lock()
+	// 之前被「移除」隐藏过的话要解除：用户是明确要它回来的。
+	if len(a.state.HiddenWorkspaces) > 0 {
+		kept := a.state.HiddenWorkspaces[:0]
+		for _, h := range a.state.HiddenWorkspaces {
+			if filepath.Clean(h) != path {
+				kept = append(kept, h)
+			}
+		}
+		a.state.HiddenWorkspaces = kept
+	}
+	// 添加即切到它：与前端「加完就进这个目录」的交互一致。设置页授权用
+	// keep_current 明确表示不要切（用户在那里授权，不是在那里开对话）。
+	if !body.KeepCurrent {
+		a.state.WorkspacePath = path
+		a.wsAt = time.Time{}
+	}
+	a.mu.Unlock()
+	a.saveState()
+
 	p, err := a.workspacePayload(r.Context())
 	if err != nil {
 		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
@@ -319,24 +403,69 @@ func (a *app) handleWorkspaceCurrent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, p)
 }
 
-// handleWorkspaceDelete 从列表里隐藏一个工作区（不删磁盘目录、不动会话历史）。
+// handleWorkspaceDelete 撤销一个工作区：从 crush 注册表里取消认领。
+//
+// 早先只把它塞进 HiddenWorkspaces「隐藏」，但隐藏挡的只是这个界面——
+// 对 crush 来说那个工作区照样是被认领的，agent 仍然能读写它。也就是说
+// 界面上写着「已移除」，实际授权还在。所以这里真的取消认领，与
+// 「设置 → 目录」的撤销走同一条路（`/api/dirs/remove`）。
+//
+// 反过来是安全的：撤销只动内存注册表，不删磁盘目录、不删会话转录
+// （`<path>/.crush/crush.db`），重新「添加」即恢复。
 func (a *app) handleWorkspaceDelete(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query().Get("path")
 	if p == "" {
 		writeErr(w, "缺少 path", http.StatusBadRequest)
 		return
 	}
-	a.mu.Lock()
-	found := false
-	for _, h := range a.state.HiddenWorkspaces {
-		if h == p {
-			found = true
+	p = filepath.Clean(p)
+	if !filepath.IsAbs(p) {
+		writeErr(w, "path 必须是绝对路径", http.StatusBadRequest)
+		return
+	}
+	// 应用自己的目录不能撤销：撤了等于让运行中的进程读不到自己的二进制。
+	if guard, blocked := a.protectedConflict(p); blocked {
+		writeErr(w, "这是应用自己的目录（"+guard+"），不能撤销授权", http.StatusBadRequest)
+		return
+	}
+
+	list, err := a.crush.ListWorkspaces(r.Context())
+	if err != nil {
+		writeErr(w, "读取工作区失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	target := ""
+	for _, ws := range list {
+		if filepath.Clean(ws.Path) == p {
+			target = ws.ID
 			break
 		}
 	}
-	if !found {
-		a.state.HiddenWorkspaces = append(a.state.HiddenWorkspaces, p)
+	if target != "" {
+		if err := a.crush.RemoveWorkspace(r.Context(), target, claimClientID); err != nil {
+			writeErr(w, "撤销授权失败："+err.Error(), http.StatusBadGateway)
+			return
+		}
+	} else {
+		// 注册表里本来就没有它：仍然记一笔隐藏，免得旧版本留下的隐藏项又冒出来。
+		a.mu.Lock()
+		found := false
+		for _, h := range a.state.HiddenWorkspaces {
+			if h == p {
+				found = true
+				break
+			}
+		}
+		if !found {
+			a.state.HiddenWorkspaces = append(a.state.HiddenWorkspaces, p)
+		}
+		a.mu.Unlock()
 	}
+	// 无论它在不在 crush 注册表里，都要从授权清单里去掉：清单决定「重启后
+	// 重新 claim 谁」，留着它就等于让「移除」在下次重启时被撤销。
+	a.forgetAuthorizedDir(p)
+
+	a.mu.Lock()
 	if a.state.WorkspacePath == p {
 		a.state.WorkspacePath = ""
 	}
@@ -384,12 +513,34 @@ func (a *app) handleWorkspaceRename(w http.ResponseWriter, r *http.Request) {
 
 // ---- 会话 ----
 
+// placeholderTitles 是 crush 新建会话时写进数据库的占位标题。crush 的自动
+// 命名（内部 titleagent）不一定会跑成功，失败时就永远留着这串占位符，所以
+// 它必须当成「没有标题」处理，否则 deriveTitle 永远轮不到，侧栏整片都显示
+// Untitled Session。比对前会折叠空白并转小写，容忍大小写/空格差异。
+var placeholderTitles = []string{"untitled session", "untitled", "未命名会话", "未命名"}
+
+// hasUsableTitle 判断 crush 给的标题是否是真的标题。
+func hasUsableTitle(title string) bool {
+	t := strings.ToLower(strings.Join(strings.Fields(title), " "))
+	if t == "" {
+		return false
+	}
+	for _, p := range placeholderTitles {
+		if t == p {
+			return false
+		}
+	}
+	return true
+}
+
 func toSessionInfo(s crushapi.Session, cwd, prov, mdl, mode string) map[string]any {
 	state := "ready"
 	if s.IsBusy {
 		state = "busy"
 	}
-	return map[string]any{
+	// title 只在真有内容时给，占位标题直接省略：前端 conversationTitle 会
+	// 退回首条用户消息，比把占位符摆到侧栏更有用。
+	out := map[string]any{
 		"id":              s.ID,
 		"cwd":             cwd,
 		"state":           state,
@@ -400,6 +551,10 @@ func toSessionInfo(s crushapi.Session, cwd, prov, mdl, mode string) map[string]a
 		"created_at":      msgTimestamp(s.CreatedAt),
 		"last_active":     msgTimestamp(s.UpdatedAt),
 	}
+	if hasUsableTitle(s.Title) {
+		out["title"] = s.Title
+	}
+	return out
 }
 
 func (a *app) handleSessions(w http.ResponseWriter, r *http.Request) {
@@ -511,8 +666,10 @@ func (a *app) listConversations(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	out := make([]map[string]any, 0, len(list))
 	for _, s := range list {
+		// crush 的自动命名失败时会留下 "Untitled Session" 占位符，不能只判
+		// 空串：那样 deriveTitle 永远轮不到，侧栏就整片 Untitled Session。
 		title := s.Title
-		if strings.TrimSpace(title) == "" {
+		if !hasUsableTitle(title) {
 			title = a.deriveTitle(ctx, wsID, s.ID)
 		}
 		state := "ready"
@@ -572,7 +729,7 @@ func (a *app) deriveTitle(ctx context.Context, wsID, sid string) string {
 
 func (a *app) patchConversation(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID             string `json:"id"`
+		ID             string  `json:"id"`
 		Title          *string `json:"title,omitempty"`
 		Archived       *bool   `json:"archived,omitempty"`
 		Pinned         *bool   `json:"pinned,omitempty"`

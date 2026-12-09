@@ -638,6 +638,26 @@ func TestSetModel(t *testing.T) {
 	}
 }
 
+func TestInitAgent(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	if err := New(srv.URL).InitAgent(context.Background(), "ws1"); err != nil {
+		t.Fatalf("InitAgent() error = %v", err)
+	}
+	// 路径写错会变成 update，那在全新工作区上是 500，测试必须钉死它。
+	if want := "/v1/workspaces/ws1/agent/init"; gotPath != want {
+		t.Fatalf("path = %q, want %q", gotPath, want)
+	}
+}
+
 func TestUpdateAgent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := "/v1/workspaces/ws1/agent/update"

@@ -271,6 +271,38 @@ func effortDisplay(v string) string {
 
 // ---- 写 ----
 
+// agentMissingHint 是 crush 在「工作区还没有 agent」时返回的那句话。
+//
+// 它区分了两种完全不同的失败：配置没写进去，和配置写进去了但没有 agent
+// 可以重载。前者要用户改输入，后者后端自己 init 一次就能继续。
+const agentMissingHint = "agent configuration is missing"
+
+// ensureAgentApplied 让 crush 重新加载 agent 配置，必要时先 init。
+//
+// 全新认领的工作区（刚装完、还没发过第一句话）是没有 agent 的，此时
+// `POST /agent/update` 会 500 `agent configuration is missing`。用户看到的
+// 是「保存配置失败」，可实际上配置已经落盘了——只是没有一个 agent 去拾起它。
+// 所以这里先试 update，撞到那句提示就 init 再 update 一次。
+//
+// 参数 label 只用于报错文案（「重载模型」/「重载配置」）。
+func (a *app) ensureAgentApplied(ctx context.Context, wsID, label string) error {
+	err := a.crush.UpdateAgent(ctx, wsID)
+	if err == nil {
+		return nil
+	}
+	if !strings.Contains(err.Error(), agentMissingHint) {
+		return fmt.Errorf("%s失败：%w", label, err)
+	}
+	// init 本身失败才真的没救：把 init 的错报出去，别拿 update 的旧错盖住。
+	if ierr := a.crush.InitAgent(ctx, wsID); ierr != nil {
+		return fmt.Errorf("%s失败（初始化 agent 出错）：%w", label, ierr)
+	}
+	if err := a.crush.UpdateAgent(ctx, wsID); err != nil {
+		return fmt.Errorf("%s失败（agent 已初始化，但重载仍失败）：%w", label, err)
+	}
+	return nil
+}
+
 // providerPatch 是前端提交的单个提供商（原本的 name/base_url/密钥/模型清单）。
 type providerPatch struct {
 	ID        string                  `json:"id"`
@@ -425,9 +457,9 @@ func (a *app) applyProviders(ctx context.Context, wsID string, patches []provide
 		}
 	}
 
-	if err := a.crush.UpdateAgent(ctx, wsID); err != nil {
+	if err := a.ensureAgentApplied(ctx, wsID, "重载模型"); err != nil {
 		// 配置已经落盘了，重载失败不该让用户以为白存：把话说明白。
-		return fmt.Errorf("配置已保存，但重载模型失败（重启 crush server 后生效）：%w", err)
+		return fmt.Errorf("配置已保存，但重载失败（重启 crush server 后生效）：%w", err)
 	}
 	return nil
 }
