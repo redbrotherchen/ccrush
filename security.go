@@ -266,6 +266,17 @@ func (a *app) handleSecurity(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, "保存失败："+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// 凭据变了，IM 渠道必须按新值重建——渠道对象是启动时用凭据构造的，
+		// 不重建的话用户在界面上刚填的 appId 永远不会生效（表现为「配了没用」）。
+		//
+		// 这里只重建、不改运行状态：正在跑的桥保持运行，新渠道下一轮就能收到消息。
+		if a.im != nil {
+			a.im.Reload()
+			// 原本没跑、现在有凭据了，顺手起来——不然用户还得再点一次「启动」。
+			if !a.im.Running() {
+				a.im.Start()
+			}
+		}
 		writeJSON(w, map[string]any{
 			"ok":       true,
 			"channels": a.security.masked(),

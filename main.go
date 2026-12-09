@@ -51,6 +51,10 @@ type app struct {
 	// security 是 IM 渠道凭据的独立存储（`.security.json`，0600）。
 	// 与 state.json 分开的理由见 security.go 顶部注释。
 	security *securityStore
+
+	// im 是 IM 消息桥（把 IM 入站消息交给 crush 的 agent，再把回复送回去）。
+	// 走的是 crush 的 session API，不是 MCP——理由见 im_bridge.go 顶部注释。
+	im *imBridge
 }
 
 type stateFile struct {
@@ -73,6 +77,11 @@ type stateFile struct {
 	// 重命名/移除概念，所以显示名与隐藏列表只存在本地 state.json 里。
 	WorkspaceNames   map[string]string `json:"workspace_names,omitempty"`
 	HiddenWorkspaces []string          `json:"hidden_workspaces,omitempty"`
+	// IMEnabled 记住用户是否把 IM 桥打开了。
+	//
+	// 这是界面偏好（想不想开），不是凭据——凭据在 .security.json。
+	// 落盘的作用是让重启后自动恢复，不然每天都得手动点一次「启动」。
+	IMEnabled bool `json:"im_enabled,omitempty"`
 	// 会话的置顶/归档同样是视图层偏好：crush 没有这两个字段，只在本地记住。
 	PinnedSessions   map[string]bool `json:"pinned_sessions,omitempty"`
 	ArchivedSessions map[string]bool `json:"archived_sessions,omitempty"`
@@ -114,6 +123,13 @@ func main() {
 	// 时订阅的话，permission_request 会落在没人在听的窗口里丢掉——agent
 	// 会一直等审批，前端也不弹卡（看起来像「审批卡不弹/反复弹」）。
 	a.hub.loopSubscribe()
+	// IM 消息桥：会话映射单独落一份 `.im-sessions.json`（不含凭据）。
+	//
+	// 这里只构造、不启动。**启动交给用户显式操作**（前端「启动」按钮，或
+	// 重启应用后的自动恢复，见 imRestore）。理由：凭据可能还没填全，
+	// 一上来就起轮询只会刷错误日志。
+	a.im = newIMBridge(a, newIMSessionStore(dataDir))
+	a.im.Restore()
 	// 这里**不再**起 re-claim 轮询。工作区由三步各管一段：
 	//   1. install_callback：安装/启动时 claim 一次，保证首个工作区可用；
 	//   2. ccrush：只在真正需要时按需补 claim（读列表为空、用户添加目录、
@@ -152,6 +168,27 @@ func (a *app) saveState() {
 	path := a.statePath()
 	a.mu.Unlock()
 	_ = os.WriteFile(path, b, 0o600)
+}
+
+// imEnabled 读「用户是否想让 IM 桥运行」。
+func (a *app) imEnabled() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state.IMEnabled
+}
+
+// setIMEnabled 记下开关并落盘。
+//
+// 只在状态真的变了才写盘：Start/Stop 内部会调它，重复调用不该产生写放大。
+func (a *app) setIMEnabled(on bool) {
+	a.mu.Lock()
+	if a.state.IMEnabled == on {
+		a.mu.Unlock()
+		return
+	}
+	a.state.IMEnabled = on
+	a.mu.Unlock()
+	a.saveState()
 }
 
 // ---- 认证：密码换令牌（ccweb TokenGate 契约） ----
@@ -304,6 +341,19 @@ func (a *app) routes(mux *http.ServeMux) {
 	}))
 	// IM 渠道凭据：GET 掩码 / PUT 保存（见 security.go）
 	mux.HandleFunc("/api/security", g(a.handleSecurity))
+	// IM 消息桥：状态 / 启停 / 渠道回调（见 im_api.go）
+	mux.HandleFunc("/api/im/status", g(a.handleIMStatus))
+	mux.HandleFunc("/api/im/start", g(a.handleIMControl))
+	mux.HandleFunc("/api/im/stop", g(a.handleIMControl))
+	mux.HandleFunc("/api/im/reload", g(a.handleIMControl))
+	// 回调入口**不能**套 g()：IM 平台推过来的请求只带自己的签名（HMAC 头、
+	// 或者微信/飞书的加密体），不可能带我们的 Bearer token。套上鉴权就等于
+	// 把入站全部 401 掉——实测就是这样，签名算对了也进不来。
+	//
+	// 安全性不靠这层：每个渠道的 handler 自己校验（webhook 的 HMAC-SHA256、
+	// 飞书的 verificationToken、钉钉的 sign、企业微信的 AES + 签名、QQ 的
+	// Ed25519）。少一层鉴权不等于少一层校验。
+	mux.HandleFunc("/api/im/hook/", a.handleIMHook)
 	mux.HandleFunc("/ws", g(a.handleWS))
 
 	// 未实现但前端可容忍的接口：503 + 中文提示（前端会静默/局部降级）
