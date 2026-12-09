@@ -219,12 +219,13 @@ func (a *app) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := a.runMain(r.Context(), script)
-	// crush 刚被重启/拉起，注册表是空的：立刻把授权清单里的目录 claim 回来，
-	// 别等低频兜底那一轮（最多要 30 秒，中间点工作区会 404）。
+	// crush 刚被重启/拉起，注册表是空的：立刻补一次 claim，别等用户点开工作区
+	// 才发现 404。这是「按需协商」而不是轮询——动作刚发生、状态确实为空，
+	// 属于真正需要的那一刻。
 	//
-	// 这是「claim 归 ccrush」那条分工的落点：cmd/main 只管起停进程，重逢清单
-	// 由 Go 侧负责。stop / restart 不做——stop 之后不该有工作区，restart 会
-	// 把本进程一起换掉，新进程启动时自己会 claim。
+	// stop / restart 不做：stop 之后本就不该有工作区，restart 会把本进程一起
+	// 换掉，新进程启动时读列表为空会自己补。cmd/main 的 start/stop/status
+	// 一律不碰 claim。
 	if err == nil && (action == "reload" || action == "start") {
 		a.reclaimWorkspaces(r.Context())
 	}

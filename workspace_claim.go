@@ -26,7 +26,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 )
 
 // rememberAuthorizedDir 把 path 记进授权清单（幂等，已存在就不动）。
@@ -112,10 +111,10 @@ func (a *app) authorizedDirs() []string {
 // 跳过不存在的目录而不算失败：用户可能从飞牛或 SSH 里删掉了一个目录，那种
 // 情况下不该让整次启动"失败"，也不该把这条记录悄悄删掉（目录可能只是暂时
 // 没挂载——比如外接盘没插）。只记日志，等它回来。
-func (a *app) reclaimWorkspaces(ctx context.Context) {
+func (a *app) reclaimWorkspaces(ctx context.Context) int {
 	dirs := a.authorizedDirs()
 	if len(dirs) == 0 {
-		return
+		return 0
 	}
 	claimed, missing, failed := 0, 0, 0
 	for _, path := range dirs {
@@ -132,30 +131,16 @@ func (a *app) reclaimWorkspaces(ctx context.Context) {
 		claimed++
 	}
 	log.Printf("re-claim 完成：成功 %d，跳过 %d，失败 %d（共 %d 个授权目录）", claimed, missing, failed, len(dirs))
+	return claimed
 }
 
-// loopReclaim 是 re-claim 的兜底轮询。
+// 说明：这里**故意没有定时轮询**。
 //
-// 主线是「crush 起来之后立刻 claim」：启动时做一次，每次 /api/service/reload
-// （以及 crush-start）之后再向 cmd/main 要一次。但还有两种边角情况靠主线盖不住：
-//   - crush 自己崩了被 cmd/main 的看护逻辑拉起（我们没收到任何请求）；
-//   - 用户绕过本应用直接重启了 crush。
+// 早先有个 loopReclaim 每 30 秒把整份清单重新 claim 一遍，用来盖住两种边角：
+// crush 崩溃被看护逻辑拉起、用户绕过本应用重启了 crush。代价是它把
+// 「一次性的启动动作」变成了「永不停止的后台写」，日志里每 30 秒刷一行
+// re-claim 完成，既掩盖了真正的问题，也让排查噪音盖过信号。
 //
-// 两种都会让注册表变空，而界面上工作区仍在（清单在 state.json 里），点进去
-// 就是 404。所以这里按低频（30s）补一次：只在 crush 健康且清单非空时才真的
-// 发请求，正常运行时那次 POST 是幂等的空转，代价可忽略。
-func (a *app) loopReclaim() {
-	go func() {
-		// 启动瞬间 crush 可能还没就绪（cmd/main 是先起 crush 再起 ccrush，
-		// 但应用中心「重启」时两者几乎同时），先等几秒再开始。
-		time.Sleep(3 * time.Second)
-		for {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if a.crush.Health(ctx) == nil {
-				a.reclaimWorkspaces(ctx)
-			}
-			cancel()
-			time.Sleep(30 * time.Second)
-		}
-	}()
-}
+// 现在改成「按需协商」：crush 的工作区注册表空了，ccrush 在真正需要它的
+// 那一刻（读工作区列表、用户添加目录、用户手动重载 crush）补一次即可。
+// 幂等仍然成立，重复调用安全，只是不再有无人触发的空转。

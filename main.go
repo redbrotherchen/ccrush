@@ -47,6 +47,10 @@ type app struct {
 	wsAt   time.Time
 
 	state stateFile
+
+	// security 是 IM 渠道凭据的独立存储（`.security.json`，0600）。
+	// 与 state.json 分开的理由见 security.go 顶部注释。
+	security *securityStore
 }
 
 type stateFile struct {
@@ -98,6 +102,7 @@ func main() {
 		webDir:     *flagWebDir,
 		data:       dataDir,
 		preferPath: *flagWorkspace,
+		security:   newSecurityStore(dataDir),
 	}
 	if a.webDir == "" {
 		a.webDir = "web"
@@ -109,10 +114,12 @@ func main() {
 	// 时订阅的话，permission_request 会落在没人在听的窗口里丢掉——agent
 	// 会一直等审批，前端也不弹卡（看起来像「审批卡不弹/反复弹」）。
 	a.hub.loopSubscribe()
-	// 把用户授权过的目录重新 claim 回来，再做低频兜底：crush 的工作区注册表
-	// 在它自己的进程里，崩溃/重载/升级后都是空的，而清单在 state.json 里。
-	// 这件事以前由 cmd/main 的 shell 钩子做，但它只知道一个默认路径。
-	a.loopReclaim()
+	// 这里**不再**起 re-claim 轮询。工作区由三步各管一段：
+	//   1. install_callback：安装/启动时 claim 一次，保证首个工作区可用；
+	//   2. ccrush：只在真正需要时按需补 claim（读列表为空、用户添加目录、
+	//      用户手动重载 crush），见 workspace_claim.go；
+	//   3. cmd/main 的 start/stop/status：完全不碰 claim，只管进程。
+	// 定时轮询会把一次性启动动作变成永久后台写，日志被空转刷满。
 
 	mux := http.NewServeMux()
 	a.routes(mux)
@@ -295,11 +302,13 @@ func (a *app) routes(mux *http.ServeMux) {
 			a.handleServiceAction(w, r)
 		}
 	}))
+	// IM 渠道凭据：GET 掩码 / PUT 保存（见 security.go）
+	mux.HandleFunc("/api/security", g(a.handleSecurity))
 	mux.HandleFunc("/ws", g(a.handleWS))
 
 	// 未实现但前端可容忍的接口：503 + 中文提示（前端会静默/局部降级）
 	for _, p := range []string{
-		"/api/claude/status", "/api/sandbox",
+		"/api/sandbox",
 		"/api/attachments", "/api/history/rows", "/api/history/subagent-usage",
 		"/api/history/export", "/api/history/preview", "/api/history/goal-tail",
 		"/api/fs/search", "/api/fs/complete", "/api/fs/raw", "/api/fs/blob",
