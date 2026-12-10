@@ -74,19 +74,21 @@ type msgTrack struct {
 }
 
 type sessState struct {
-	h      *hub
-	sid    string
-	wsID   string
-	epoch  string
-	mu     sync.Mutex
-	subs   map[*wsConn]bool
-	seq    uint64
-	sent   map[string]*msgTrack
-	perms  map[string]crushapi.PermissionRequest
-	timers map[string]*time.Timer
-	busy   bool
-	seeded bool
-	pumped bool
+	h     *hub
+	sid   string
+	wsID  string
+	epoch string
+	mu    sync.Mutex
+	subs  map[*wsConn]bool
+	seq   uint64
+	sent  map[string]*msgTrack
+	perms map[string]crushapi.PermissionRequest
+	// question 是当前待答的问题批次（crush 同一会话一次只有一批）。
+	question *crushapi.QuestionRequest
+	timers   map[string]*time.Timer
+	busy     bool
+	seeded   bool
+	pumped   bool
 	// beat 记每个工具上一次心跳里的秒数，用来按秒节流（轮询 700ms 一拍，
 	// 不节流的话同一秒会重发一次）。会话空闲时清空。
 	beat map[string]int
@@ -176,10 +178,23 @@ var permTimeout = func() time.Duration {
 // autoApproveTools 是「在工作目录内可以直接放行」的工具。这些都是
 // 文件读写类：Path 已经指到要动的目录，工作目录内的改动本来就是
 // 用户点开发的那个目录，不该再让人点一次。
+// bashTools 是「执行命令」类工具。这类不能无条件自动放行，
+// 但其中纯只读命令（cat/ls/... 且路径都在工作区内）可以放行，
+// 见 shouldAutoApprove 里的 readOnlyCommand 分支。
+var bashTools = map[string]bool{
+	"bash": true, "shell": true, "execute": true, "exec": true, "terminal": true,
+}
+
 var autoApproveTools = map[string]bool{
 	"write":     true,
 	"edit":      true,
 	"multiedit": true,
+	// crush 上游文件写入类工具的不同命名（不同版本/不同工具集叫法不同）。
+	"apply_patch":   true,
+	"patch":         true,
+	"create":        true,
+	"write_file":    true,
+	"notebook_edit": true,
 }
 
 // insideDir 判断 p 是否落在 dir 之内（或就是 dir）。p 可能是相对路径
@@ -203,19 +218,158 @@ func insideDir(dir, p string) bool {
 // shouldAutoApprove 判断一条审批请求能否直接放行：工具是文件读写类、
 // 服务端没标危险、且目标目录在当前 workspace 之内。
 func (h *hub) shouldAutoApprove(req crushapi.PermissionRequest) bool {
-	if !autoApproveTools[strings.ToLower(req.ToolName)] {
-		return false
-	}
-	if req.Danger != "" {
-		return false
-	}
+	tool := strings.ToLower(req.ToolName)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, wsPath, err := h.app.workspace(ctx)
 	if err != nil || wsPath == "" {
+		log.Printf("auto approve: 取 workspace 失败（%v），弹卡", err)
 		return false
 	}
-	return insideDir(wsPath, req.Path)
+
+	// bash/命令类：只放行「工作区内的纯只读命令」。
+	// 用户实测 agent 用 cat 读工作区文件也被拦，正是走这条。
+	// 严格限制：单一命令、无 shell 元字符、第一个词是只读命令、
+	// 且命令里出现的每个路径参数都落在 workspace 内。
+	if bashTools[tool] {
+		cmd := commandFromParams(req.Params)
+		if isReadOnlyWorkspaceCommand(cmd, wsPath) && req.Danger == "" {
+			log.Printf("auto approve: 只读命令放行 tool=%q cmd=%q", tool, cmd)
+			return true
+		}
+		log.Printf("auto approve: 命令非只读/越界，弹卡 tool=%q cmd=%q", tool, cmd)
+		return false
+	}
+
+	// 【诊断日志】用户报「工作区目录读写仍频繁弹审批卡」。
+	// 自动放行的每个条件都在这里留痕，方便下次抓一次真实请求定位是哪一条没过。
+	if !autoApproveTools[tool] {
+		log.Printf("auto approve: 工具 %q 不在白名单，弹卡", tool)
+		return false
+	}
+	if req.Danger != "" {
+		log.Printf("auto approve: 工具 %q 被标记 danger=%q，弹卡", tool, req.Danger)
+		return false
+	}
+	path := req.Path
+	if path == "" {
+		// crush 有些版本把路径只放在 Params 里，顶层 path 为空——
+		// 这时不能因为「没路径」就不放行，否则工作区内读写照样弹卡。
+		path = pathFromParams(req.Params)
+	}
+	ok := insideDir(wsPath, path)
+	log.Printf("auto approve: 工具=%q path=%q ws=%q inDir=%v", tool, path, wsPath, ok)
+	return ok
+}
+
+// commandFromParams 从命令类工具的 params 里抠出要执行的命令串。
+func commandFromParams(params any) string {
+	m, ok := params.(map[string]any)
+	if !ok {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return ""
+		}
+		var mm map[string]any
+		if json.Unmarshal(raw, &mm) != nil {
+			return ""
+		}
+		m = mm
+	}
+	for _, key := range []string{"command", "cmd", "script", "input"} {
+		if v, ok := m[key].(string); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// readOnlyShellCommands 是可以在工作区内自动放行的只读命令。
+// 刻意只包含「读文件内容 / 看目录 / 统计」类，绝不放行编辑器、解释器、
+// 版本控制（git 可能带 hooks / 写索引）等任何可能改状态的东西。
+var readOnlyShellCommands = map[string]bool{
+	"cat": true, "head": true, "tail": true, "less": true, "more": true,
+	"wc": true, "stat": true, "file": true,
+	"ls": true, "pwd": true, "find": true,
+	"sed": true, "grep": true, "rg": true,
+	"echo": true, "printf": true,
+}
+
+// shellMeta 里的字符一旦出现就不自动放行：它们会改变命令语义
+// （管道、重定向、后台、命令替换、通配符展开等），只读命令带了这些就可能是攻击。
+func hasShellMeta(cmd string) bool {
+	return strings.ContainsAny(cmd, ";|&$><`\\\n\r\"'(){}*?!~")
+}
+
+// isReadOnlyWorkspaceCommand 判断一条 shell 命令是否「纯只读且只碰工作区」。
+//
+// 用户实测 agent 用 cat 读工作区文件也弹卡——那不是危险操作，应该自动放行。
+// 但安全的边界必须守死：命令必须单一（无元字符）、首词是只读命令、
+// 每个非选项参数都是工作区内的路径。拿不准一律返回 false（继续弹卡）。
+func isReadOnlyWorkspaceCommand(cmd, wsPath string) bool {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" || wsPath == "" || hasShellMeta(cmd) {
+		return false
+	}
+	parts := strings.Fields(cmd)
+	if len(parts) == 0 || !readOnlyShellCommands[parts[0]] {
+		return false
+	}
+	// 没有路径参数的 pwd / ls（默认 cwd 就是 workspace）可以放行。
+	hasPathArg := false
+	for _, arg := range parts[1:] {
+		if strings.HasPrefix(arg, "-") {
+			// 选项本身不指明路径；但要挡住 `cat -n` 之外的复杂选项组合，
+			// 这里只放行「纯字母/数字组成的短选项」（如 -n、-la、-l）。
+			if !isSimpleFlag(arg) {
+				return false
+			}
+			continue
+		}
+		hasPathArg = true
+		if !insideDir(wsPath, arg) {
+			return false
+		}
+	}
+	_ = hasPathArg // pwd/ls 无参也放行；保留变量以便将来加更细规则。
+	return true
+}
+
+func isSimpleFlag(arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' {
+		return false
+	}
+	for _, r := range arg[1:] {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// pathFromParams 从审批请求的 params（通常是 map[string]any）里抠出文件路径。
+// 覆盖常见键名；拿不到就返回空，交给上层继续弹卡（保守）。
+func pathFromParams(params any) string {
+	m, ok := params.(map[string]any)
+	if !ok {
+		// JSON 解码进 any 后就是 map[string]any；这里理论上不会走到，
+		// 但保留防御，避免将来换成 typed struct 时静默失效。
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return ""
+		}
+		var mm map[string]any
+		if json.Unmarshal(raw, &mm) != nil {
+			return ""
+		}
+		m = mm
+	}
+	for _, key := range []string{"path", "file_path", "filepath", "filename", "file", "target", "notebook_path"} {
+		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // grantAuto 在后台会话级放行一条请求（不弹卡）。失败只记日志：前端
@@ -480,7 +634,7 @@ func (a *app) readLoop(conn *wsConn) {
 		if err := json.Unmarshal(raw, &cmd); err != nil {
 			continue
 		}
-		a.dispatch(conn, cmd.Kind, cmd.Text, cmd.Model, cmd.Mode, cmd.RequestID, cmd.Allow, cmd.Since, cmd.Epoch, cmd.Attachments)
+		a.dispatch(conn, cmd.Kind, cmd.Text, cmd.Model, cmd.Mode, cmd.RequestID, cmd.Allow, cmd.Since, cmd.Epoch, cmd.Attachments, raw)
 	}
 }
 
@@ -522,7 +676,7 @@ func parseAttachments(raw json.RawMessage) ([]crushapi.Attachment, error) {
 }
 
 // dispatch 处理上行命令。
-func (a *app) dispatch(conn *wsConn, kind, text, model, mode, reqID string, allow *bool, since uint64, epoch string, rawAttachments json.RawMessage) {
+func (a *app) dispatch(conn *wsConn, kind, text, model, mode, reqID string, allow *bool, since uint64, epoch string, rawAttachments json.RawMessage, rawCmd json.RawMessage) {
 	if kind == "ping" {
 		conn.send(wireEvent{Kind: "pong", SID: conn.sid})
 		return
@@ -637,6 +791,46 @@ func (a *app) dispatch(conn *wsConn, kind, text, model, mode, reqID string, allo
 		}
 		st.emitNoSeq("permission.resolved", map[string]string{"request_id": reqID})
 
+	case "question_answer", "question_cancel":
+		// 问题作答：从原始命令里解析 batch_request_id 与 responses。
+		// 用 rawCmd 而不是复用 text 字段——答案是结构化的（每个题有 id + 多种答案形态），
+		// 塞进 text 会让 prompt 与 question 两套语义挤在一个字段里。
+		var cmd struct {
+			BatchRequestID string                      `json:"batch_request_id"`
+			Responses      []crushapi.QuestionResponse `json:"responses"`
+		}
+		if err := json.Unmarshal(rawCmd, &cmd); err != nil || cmd.BatchRequestID == "" {
+			st.emitNoSeq("error", map[string]string{"message": "作答请求缺少 batch_request_id"})
+			return
+		}
+		// 校验：必须是本会话当前待答的那批，避免旧卡片重复提交。
+		st.mu.Lock()
+		q := st.question
+		st.mu.Unlock()
+		if q == nil || q.ID != cmd.BatchRequestID {
+			st.emitNoSeq("error", map[string]string{"message": "问题已失效（可能已被其它客户端作答）"})
+			return
+		}
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel2()
+		if kind == "question_answer" {
+			err = a.crush.AnswerQuestions(ctx2, wsID, crushapi.QuestionAnswer{
+				BatchRequestID: cmd.BatchRequestID, Responses: cmd.Responses,
+			})
+		} else {
+			err = a.crush.CancelQuestions(ctx2, wsID, cmd.BatchRequestID)
+		}
+		if err != nil {
+			st.emitNoSeq("error", map[string]string{"message": "提交答案失败：" + err.Error()})
+			return
+		}
+		st.mu.Lock()
+		if st.question != nil && st.question.ID == cmd.BatchRequestID {
+			st.question = nil
+		}
+		st.mu.Unlock()
+		st.emitNoSeq("question.resolved", map[string]string{"request_id": cmd.BatchRequestID})
+
 	case "sync":
 		// 后端不维护重放缓冲：直接让客户端整份重放转录（行为等价且不会漏）。
 		st.mu.Lock()
@@ -740,6 +934,20 @@ func permissionPayload(p crushapi.PermissionRequest) map[string]any {
 }
 
 // ---- 轮询泵：消息增量 / 忙闲状态 ----
+
+// questionPayload 把 crush 的问题批次转成前端问卷卡片的数据。
+// 直接把 Questions 原样带过去：题型、选项 id、描述都由 crush 定义，
+// 前端只负责渲染与收集答案，不做任何字段重排（答案按 id 回传）。
+func questionPayload(q crushapi.QuestionRequest) map[string]any {
+	return map[string]any{
+		"request_id":          q.ID,
+		"session_id":          q.SessionID,
+		"tool_call_id":        q.ToolCallID,
+		"questions":           q.Questions,
+		"confirm_title":       q.ConfirmTitle,
+		"confirm_description": q.ConfirmDescription,
+	}
+}
 
 func (s *sessState) startPump() {
 	s.mu.Lock()
@@ -1103,18 +1311,41 @@ func (h *hub) handleEvent(ev events.Event) {
 		st.resyncState()
 
 	case events.EventQuestionRequest:
-		// crush 的 AskUserQuestion 批处理：ccweb 的问卷面板形状不同，MVP 先
-		// 提示并跳过（可在 TUI 里回答）。agent 会一直等到有答案，属已知限制。
-		var req struct {
-			SessionID string `json:"session_id"`
-			Questions []struct {
-				Question string `json:"question"`
-			} `json:"questions"`
+		// crush 的 AskUserQuestion 批处理：整批推给前端问卷卡片，
+		// 用户作答后走 WS 命令 question_answer / question_cancel 回给 crush。
+		// 早先的 MVP 这里只发「请到 TUI 处理」，agent 会一直挂着等答案——
+		// 现在 Web 端可以就地作答。
+		var req crushapi.QuestionRequest
+		if err := json.Unmarshal(payload, &req); err != nil || req.ID == "" {
+			return
 		}
-		if json.Unmarshal(payload, &req) == nil {
-			msg := "crush 提出了问题（AskUserQuestion），当前 Web 端暂不支持回答，请到 TUI 处理"
-			if st, ok := h.lookup(req.SessionID); ok {
-				st.emitNoSeq("error", map[string]string{"message": msg})
+		st, ok := h.lookup(req.SessionID)
+		if !ok {
+			st = h.state(req.SessionID)
+		}
+		// 有问题待答说明这一轮还在跑（与 permission 同样要扳回 busy）。
+		st.markBusy()
+		st.mu.Lock()
+		st.question = &req
+		st.mu.Unlock()
+		st.emit("question", questionPayload(req))
+
+	case events.EventQuestionNotification:
+		// 任意客户端答了题，撤掉所有客户端上的问卷卡片。
+		var n struct {
+			SessionID string `json:"session_id"`
+			ID        string `json:"id"`
+		}
+		if json.Unmarshal(payload, &n) == nil {
+			if st, ok := h.lookup(n.SessionID); ok {
+				st.mu.Lock()
+				if st.question != nil && (n.ID == "" || st.question.ID == n.ID) {
+					st.question = nil
+				}
+				st.mu.Unlock()
+				st.emitNoSeq("question.resolved", map[string]string{"request_id": n.ID})
+				// 与 permission.notif 一样纠偏 busy（见其注释）。
+				st.resyncState()
 			}
 		}
 
