@@ -31,6 +31,9 @@ type fakeCrush struct {
 	sessions map[string]*fakeSession
 	// sentPrompts 记录收到的 prompt，用于断言「消息确实交给了 agent」。
 	sentPrompts []string
+	// configSets 记录 config/set 被调用了几次，用于断言「被后端拒绝的写入
+	// 根本没发到上游」。
+	configSets int
 }
 
 type fakeSession struct {
@@ -109,6 +112,15 @@ func (f *fakeCrush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.writeJSON(w, map[string]any{"id": s.id, "title": s.title, "is_busy": s.busy})
 		return
 
+	case len(rest) == 2 && rest[0] == "config" && rest[1] == "set" && r.Method == http.MethodPost:
+		f.configSets++
+		f.writeJSON(w, map[string]any{"ok": true})
+		return
+
+	case len(rest) == 1 && rest[0] == "config" && r.Method == http.MethodGet:
+		f.writeJSON(w, map[string]any{})
+		return
+
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "messages":
 		s, ok := f.sessions[rest[1]]
 		if !ok {
@@ -142,6 +154,13 @@ func (f *fakeCrush) finish(sid, reply string) {
 		Parts:     []crushapi.MessagePart{{Type: "text", Data: []byte(`{"text":"` + reply + `"}`)}},
 	})
 	s.busy = false
+}
+
+// configWrites 返回上游收到的 config/set 次数。
+func (f *fakeCrush) configWrites() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.configSets
 }
 
 // prompts 返回收到的 prompt 副本。

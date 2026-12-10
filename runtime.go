@@ -58,13 +58,13 @@ type runtimeSkill struct {
 // 三张表 + 主题一次返回：运行时页是「一眼看全」的页面，分四个请求只会让
 // 首屏出现四段先后跳出的内容。
 type runtimePayload struct {
-	Mcp        []runtimeMcp   `json:"mcp"`
-	Skills     []runtimeSkill `json:"skills"`
-	Lsps       []string       `json:"lsps"`
-	Theme      any            `json:"theme"`
-	Workspace  string         `json:"workspace"`
-	WorkspaceID string        `json:"workspace_id"`
-	Permission string         `json:"permission_mode"`
+	Mcp         []runtimeMcp   `json:"mcp"`
+	Skills      []runtimeSkill `json:"skills"`
+	Lsps        []string       `json:"lsps"`
+	Theme       any            `json:"theme"`
+	Workspace   string         `json:"workspace"`
+	WorkspaceID string         `json:"workspace_id"`
+	Permission  string         `json:"permission_mode"`
 	// Error 非空表示这次没查全，前端必须显示，不能当成「一个都没有」。
 	Error string `json:"error,omitempty"`
 }
@@ -588,6 +588,15 @@ func (a *app) handleRuntimeConfig(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, "scope 只能是 0（全局）或 1（工作区）", http.StatusBadRequest)
 			return
 		}
+		// data_directory 只认全局层：上游对工作区级的这个键**照收不误**（200，
+		// 文件也真写进 .crush/crush.json），但启动时静默忽略。界面上于是表现成
+		// 「保存成功、重启还是老目录」。与其让用户去猜，不如在这里直接拒绝。
+		if key == "options.data_directory" && scope == crushapi.ScopeWorkspace {
+			writeErr(w, "options.data_directory 只对全局配置生效：请切到「全局」再保存，"+
+				"保存后还要在「服务」里重载引擎（或重启应用）才会用新目录。"+
+				"工作区级写入会被 crush 静默忽略。", http.StatusBadRequest)
+			return
+		}
 		value, err := normalizeConfigValue(kind, body.Value)
 		if err != nil {
 			writeErr(w, err.Error(), http.StatusBadRequest)
@@ -648,6 +657,12 @@ const errInvalidScope scopeErr = "scope 只能是 0（全局）或 1（工作区
 // 所以全局值只能从工作区视角读回来的合并配置里取——它本身就包含全局层
 // （crush 把全局配置合并进工作区配置）。这也是为什么界面上「全局」与
 // 「工作区」两档读到的值在没被覆盖时是同一个。
+//
+// 【这个端点返回的是「生效值」，不是「写入值」】工作区级写入的键会被直接
+// 合并生效，所以回读等于写入；但有几类键 crush 只认全局层（options.data_directory
+// 就是），写进 .crush/crush.json 后启动时被静默忽略，回读于是永远显示老值。
+// 界面上就表现成「保存成功但没变」。这类键在 PUT 处直接拦下（见 handleRuntimeConfig），
+// 别再指望这里回读出来。
 func (a *app) configValues(ctx context.Context, wsID string, scope int) (map[string]any, error) {
 	cfg, err := a.crush.GetWorkspaceRawConfig(ctx, wsID)
 	if err != nil {

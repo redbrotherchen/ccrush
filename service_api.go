@@ -1,13 +1,14 @@
-// 「设置 → 部署」里那块「服务管理」：查询状态、启动/停止/重启/重载。
+// 「设置 → 部署」里那块「服务管理」：查询状态、启动/停止/重载引擎。
 //
-// 【唯一实现原则】分工是两半，各自只有一份，不重叠：
-//   - pid 文件、进程身份校验、起停进程：只在 cmd/common 里。Go 侧一律通过
-//     调用 cmd/main 的 start|stop|restart|reload|status 来驱动，绝不自己
-//     spawn/kill。两边各写一套就会互相覆盖 pid 文件，应用中心看到的状态立刻
-//     错乱（见项目记忆里那条定论）。
-//   - 工作区 claim：只在 Go 侧（workspace_claim.go）。crush 的 workspace 是
-//     "客户端持有的"登记，谁能连上谁负责重新登记；cmd/main 只管起停进程，
-//     起完由本进程 reclaimWorkspaces 把授权清单里的目录认回来。
+// 【分工】pid 文件与进程身份校验仍然只在 cmd/common 里（应用中心靠它判断
+// 运行状态），但 **引擎的起停归本进程**（见 engine.go）：exec.Cmd + Wait +
+// syscall.Kill 比 fork 一个 shell 再解析输出短一个数量级。两边各写一套会互相
+// 覆盖 pid 文件，应用中心看到的状态立刻错乱（见项目记忆里那条定论）。
+//
+// 【没有 restart】重启 ccrush 自己会让发起请求的连接先断，`exec.CommandContext`
+// 随即把子 shell 连同它的启动步骤一起杀掉 —— 实测日志里只有「停止 ccrush」
+// 没有「启动 ccrush」，服务就死在半路。所以面板只提供引擎动作；重启走应用
+// 中心或 systemctl。
 //
 // 【安全红线】二进制与脚本路径全部由固定规则推导，**绝不接受前端传路径或
 // PID**，否则等于给 web 开了任意进程控制。只用 exec.Command(绝对路径, argv...)
@@ -23,7 +24,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,56 +32,14 @@ import (
 	"time"
 )
 
-// serviceAction 是允许执行的动作，白名单之外一律拒绝。
+// engineAction 是本进程直接执行的引擎动作（名字 → 中文说明，仅用于日志）。
 //
-// start/stop 走的是 cmd/main 的 **crush-start / crush-stop**，不是整体的
-// start/stop：调用这些接口的是 ccrush 自己的 HTTP 处理器，整体 stop 会把它
-// 一起杀掉，于是「停止」之后页面再也发不出「启动」，用户只能去应用中心重启
-// 整个应用。面板管的是 crush 引擎，整体启停留给应用中心。
-//
-// restart 会重启 ccrush 自己（页面短暂断开），这是它和 reload 的区别。
-var serviceAction = map[string]string{
-	"start":   "crush-start",
-	"stop":    "crush-stop",
-	"restart": "restart",
-	"reload":  "reload",
-}
-
-// scriptMain 定位生命周期脚本 cmd/main。
-//
-// 首选 CCRUSH_MAIN_SCRIPT：由 cmd/common 在拉起 ccrush 时注入，是**唯一可靠**
-// 的来源。安装后 cmd/ 并不在 TRIM_APPDEST 里——框架把它放在自己管理的目录
-// （不同版本可能在 @appmeta、或根目录），实测 `/vol2/@appcenter/ccrush/` 下
-// 只有 config/ server/ ui/ share/，没有 cmd/。所以任何「从 TRIM_APPDEST 或
-// 可执行文件反推」的写法在真机上都会失败。
-//
-// 反推只作为开发期兜底（本地 sim 环境里 cmd/ 和 app/ 是兄弟目录）。
-func (a *app) scriptMain() (string, error) {
-	if v := strings.TrimSpace(os.Getenv("CCRUSH_MAIN_SCRIPT")); v != "" {
-		if _, err := os.Stat(v); err == nil {
-			return v, nil
-		}
-	}
-	var cands []string
-	if dest := strings.TrimSpace(os.Getenv("TRIM_APPDEST")); dest != "" {
-		cands = append(cands,
-			filepath.Join(filepath.Dir(dest), "cmd", "main"),
-			filepath.Join(dest, "cmd", "main"),
-		)
-	}
-	if exe, err := os.Executable(); err == nil {
-		cands = append(cands, filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(exe))), "cmd", "main"))
-	}
-	for _, p := range cands {
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-	}
-	tried := strings.Join(cands, "、")
-	if tried == "" {
-		tried = "（没有候选路径）"
-	}
-	return "", errors.New("找不到生命周期脚本 cmd/main（CCRUSH_MAIN_SCRIPT 未注入，反推候选：" + tried + "）")
+// 「停止之后永远点不到启动」那个老坑在这里不会再发生：stop 只打引擎，ccrush
+// 的 HTTP 服务一直活着，启动按钮随时可用。
+var engineAction = map[string]string{
+	"start":  "启动引擎",
+	"stop":   "停止引擎",
+	"reload": "重载引擎",
 }
 
 // pkgVarDir 返回 TRIM_PKGVAR（pid 与日志所在），拿不到就退回 state 目录。
@@ -101,25 +59,28 @@ type procInfo struct {
 
 // serviceStatus 汇总两个进程与端口健康。
 //
-// Managed 表示「这两个进程由本应用的包生命周期脚本托管」——也就是真机上
-// （fnOS 的 fpk 安装形态）。普通 PC 上 ccrush 往往是 systemd 或终端手动起的，
-// 没有 cmd/main，此时 managed=false：**状态仍然有意义**（能看出 crush 在不在
-// 跑），但**按钮必须禁用**，因为点下去只会得到「找不到生命周期脚本」。
+// 两个 managed 字段各有含义，**不要合并**：
+//   - EngineManaged：本进程能不能托管引擎（二进制找得到 + -crush-url 指本机）。
+//     它决定启动 / 停止 / 重载三个按钮可用不可用。
+//   - EngineOwned：引擎子进程此刻确实是本进程拉起来的。false 而 EngineManaged
+//     为 true，说明引擎是别人起的（systemd / 手动），能看不能杀。
 //
-// 早先把这一整块挂在「设置 → CLI」页尾，于是 PC 用户点开 CLI 页就撞上这个
-// 报错——那正是这次要修的问题。
+// 旧的单字段 Managed 保留为「至少有一个动作能做」，前端据此决定要不要显示
+// 「这台机器上不归我管」那句提示。
 type serviceStatus struct {
-	Managed   bool       `json:"managed"`
-	Running   bool       `json:"running"`
-	Procs     []procInfo `json:"procs"`
-	CrushURL  string     `json:"crush_url"`
-	WebPort   int        `json:"web_port"`
-	CrushPort int        `json:"crush_port"`
-	CrushOK   bool       `json:"crush_ok"`
-	WebOK     bool       `json:"web_ok"`
-	LogDir    string     `json:"log_dir"`
-	Action    string     `json:"action,omitempty"`
-	Output    string     `json:"output,omitempty"`
+	Managed       bool       `json:"managed"`
+	EngineManaged bool       `json:"engine_managed"`
+	EngineOwned   bool       `json:"engine_owned"`
+	Running       bool       `json:"running"`
+	Procs         []procInfo `json:"procs"`
+	CrushURL      string     `json:"crush_url"`
+	WebPort       int        `json:"web_port"`
+	CrushPort     int        `json:"crush_port"`
+	CrushOK       bool       `json:"crush_ok"`
+	WebOK         bool       `json:"web_ok"`
+	LogDir        string     `json:"log_dir"`
+	Action        string     `json:"action,omitempty"`
+	Output        string     `json:"output,omitempty"`
 }
 
 // readPID 读 pid 文件。读不到或不是数字都返回 0。
@@ -149,27 +110,6 @@ func pidAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
 
-// runMain 执行一次 cmd/main 的动作，返回合并输出。
-//
-// ctx 带超时：启动要等两个进程健康（crush ~3s + ccrush），60 秒足够；
-// 超时则杀掉子进程，避免界面一直转圈。
-func (a *app) runMain(ctx context.Context, action string) (string, error) {
-	script, err := a.scriptMain()
-	if err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, script, action)
-	cmd.Env = os.Environ()
-	out, err := cmd.CombinedOutput()
-	text := strings.TrimSpace(string(out))
-	if ctx.Err() == context.DeadlineExceeded {
-		return text, errors.New("操作超时（120 秒）：服务可能卡在启动，请查看日志")
-	}
-	return text, err
-}
-
 // handleServiceStatus 汇报两个进程与两个端口的健康。
 //
 // 以 cmd/main status 的退出码为准（0=两个都活，3=未运行），pid 文件只用来
@@ -187,21 +127,36 @@ func (a *app) collectStatus(ctx context.Context) serviceStatus {
 		WebPort:   webPortHint(),
 		CrushPort: a.crushPortHint(),
 	}
-	// managed 的判据就是脚本找不找得到：找得到才谈得上「由包托管」。
-	// 这里只 stat 一次，不执行脚本——status 接口必须廉价。
-	if _, err := a.scriptMain(); err == nil {
-		st.Managed = true
+	// 两项能力判定都只 stat / 读内存，不执行脚本：status 接口必须廉价。
+	st.EngineManaged = a.engine.CanManage()
+	st.EngineOwned = a.engine.Owned()
+	st.Managed = st.EngineManaged
+
+	// 引擎的 pid 优先取托管记录：pid 文件可能残留上一代实例的号，而 PID 会被
+	// 复用，读文件得到的「存活」是假的。托管时手上的 *os.Process 才是事实。
+	crushPID := a.engine.Pid()
+	if crushPID == 0 {
+		crushPID = readPID(pv, "crush")
 	}
 	for _, name := range []string{"crush", "ccrush"} {
-		pid := readPID(pv, name)
+		pid := crushPID
+		if name == "ccrush" {
+			pid = readPID(pv, name)
+		}
 		st.Procs = append(st.Procs, procInfo{Name: name, PID: pid, Running: pidAlive(pid)})
 	}
 	// 端口探测比 pid 更接近用户感知：进程活着但没监听 = 用不了。
 	//
 	// 两次探测并行发出：串行时最坏要 3 秒（两个 1.5s 都超时），而状态是轮询的，
 	// 串起来会把整页拖成「点了没反应」的观感。
-	crushURL := "http://127.0.0.1:" + strconv.Itoa(st.CrushPort) + "/v1/health"
-	webURL := "http://127.0.0.1:" + strconv.Itoa(st.WebPort) + "/api/health"
+	// 探测地址必须跟着实际监听地址走。
+	//
+	// 早先这里写死 127.0.0.1，而真机/本机部署常把 -bind 绑在具体网卡上
+	// （如 172.16.130.54:8090）：loopback 上没有监听，探测必然失败，状态页
+	// 于是长期显示「未运行」，而服务其实好好的——状态页最不该说谎的就是这一行。
+	// 绑 0.0.0.0 / :: 时翻成对应协议的回环地址（0.0.0.0 本身不可连）。
+	crushURL := "http://" + probeHost(a.crushProbeHost(), "") + ":" + strconv.Itoa(st.CrushPort) + "/v1/health"
+	webURL := "http://" + probeHost("", webBindHost()) + ":" + strconv.Itoa(st.WebPort) + "/api/health"
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -242,55 +197,49 @@ func probeHTTP(ctx context.Context, url string, timeout time.Duration) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// handleServiceAction 执行 start|stop|restart|reload。
+// handleServiceAction 执行 start|stop|reload。
 //
 // 路径形如 POST /api/service/start；动作名走白名单，其余 404。
+//
+// 三个动作全部在本进程内完成（handleEngineAction），不再 fork cmd/main：
+// 引擎的 pid 与健康都在手上，fork 一层 shell 只会让错误变得含糊。
 func (a *app) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, "仅支持 POST", http.StatusMethodNotAllowed)
 		return
 	}
 	action := strings.TrimPrefix(r.URL.Path, "/api/service/")
-	script, ok := serviceAction[action]
-	if !ok {
-		writeErr(w, "不支持的操作："+action, http.StatusNotFound)
+	if _, ok := engineAction[action]; ok {
+		a.handleEngineAction(w, r, action)
 		return
 	}
-	// 没有生命周期脚本就**不要假装执行**：runMain 会以「找不到 cmd/main」失败，
-	// 前端只会看到一句没头没尾的错误。这里明确说清「这台机器上进程不归我管」，
-	// 并给出真正能用的那条命令。
-	if _, err := a.scriptMain(); err != nil {
-		writeJSONStatus(w, map[string]any{
-			"error": "当前不是 fnOS 应用包部署：crush 与 ccrush 由系统服务托管，面板无法启停。" +
-				"请在终端执行 systemctl --user restart crush-server.service，" +
-				"或手动重启对应进程。",
-			"action": action,
-			"status": a.collectStatus(r.Context()),
-		}, http.StatusConflict)
+	// restart 曾经在这里，但它是**结构上做不到**：重启的第一步是停掉 ccrush
+	// 自己，发起请求的连接随即断开，`exec.CommandContext` 会把这个子 shell
+	// 连同它后面的启动步骤一起杀掉（实测日志里只有「停止 ccrush」，没有
+	// 之后任何「启动 ccrush」）。所以不是修 bug，是这个动作不该存在。
+	if action == "restart" {
+		writeErr(w, "面板不提供重启：重启 Web 控制台会让发起请求的连接先断，启动步骤跑不到。"+
+			"请在应用中心重启动应用，或执行 systemctl --user restart ccrush.service。",
+			http.StatusConflict)
 		return
 	}
-	out, err := a.runMain(r.Context(), script)
-	// crush 刚被重启/拉起，注册表是空的：立刻补一次 claim，别等用户点开工作区
-	// 才发现 404。这是「按需协商」而不是轮询——动作刚发生、状态确实为空，
-	// 属于真正需要的那一刻。
-	//
-	// stop / restart 不做：stop 之后本就不该有工作区，restart 会把本进程一起
-	// 换掉，新进程启动时读列表为空会自己补。cmd/main 的 start/stop/status
-	// 一律不碰 claim。
-	if err == nil && (action == "reload" || action == "start") {
-		a.reclaimWorkspaces(r.Context())
-	}
-	// 无论成功失败都刷新一次状态：失败时用户更需要看到「现在到底什么状态」。
-	st := a.collectStatus(r.Context())
+	writeErr(w, "不支持的操作："+action, http.StatusNotFound)
+}
+
+// handleEngineAction 执行引擎动作：在本进程内起停子进程。
+//
+// 与旧版走 cmd/main 的差别在于**错误质量**：以前只能把 shell 的合并输出
+// 原样丢给用户，现在能说清是哪一步失败（找不到二进制 / 端口被占 / 健康超时）。
+func (a *app) handleEngineAction(w http.ResponseWriter, r *http.Request, action string) {
+	ctx := r.Context()
+	out, err := a.runEngineAction(ctx, action)
+
+	st := a.collectStatus(ctx)
 	st.Action = action
 	st.Output = out
 	if err != nil {
-		msg := "操作失败：" + err.Error()
-		if out != "" {
-			msg += "\n" + out
-		}
 		writeJSONStatus(w, map[string]any{
-			"error":  msg,
+			"error":  "操作失败：" + err.Error(),
 			"action": action,
 			"output": out,
 			"status": st,
@@ -298,6 +247,51 @@ func (a *app) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"action": action, "output": out, "status": st})
+}
+
+// runEngineAction 是三个引擎动作的唯一实现。
+func (a *app) runEngineAction(ctx context.Context, action string) (string, error) {
+	if a.engine == nil {
+		return "", errors.New("引擎托管未启用")
+	}
+	switch action {
+	case "start":
+		if !a.engine.CanManage() {
+			return "", errors.New("找不到可托管的 crush 引擎二进制：请把 crush 放在 ccrush 同目录，或用 -crush-bin 指定")
+		}
+		if a.engine.Owned() {
+			return "引擎已在运行", nil
+		}
+		if err := a.engine.startAndWait(ctx); err != nil {
+			return "", err
+		}
+		// 引擎刚起，crush 的注册表是空的：立刻补 claim，别等用户点开工作区才发现 404。
+		a.reclaimWorkspaces(ctx)
+		return "引擎已启动", nil
+	case "stop":
+		if !a.engine.Owned() {
+			// 不是我们起的进程绝不动：那只可能是系统服务或用户手工起的，
+			// 杀掉它等于越过托管边界去动别人的进程。
+			return "引擎不是由本服务启动的，未执行停止", nil
+		}
+		if err := a.engine.Stop(); err != nil {
+			return "", err
+		}
+		return "引擎已停止（面板仍在运行）", nil
+	case "reload":
+		if !a.engine.CanManage() {
+			return "", errors.New("找不到可托管的 crush 引擎二进制：请把 crush 放在 ccrush 同目录，或用 -crush-bin 指定")
+		}
+		if err := a.engine.Stop(); err != nil {
+			return "", err
+		}
+		if err := a.engine.startAndWait(ctx); err != nil {
+			return "", err
+		}
+		a.reclaimWorkspaces(ctx)
+		return "引擎已重载（工作区已重新认领）", nil
+	}
+	return "", errors.New("不支持的操作：" + action)
 }
 
 // writeJSONStatus 与 writeJSON 相同，但能指定状态码（失败时前端要看错误）。
@@ -340,6 +334,43 @@ func (a *app) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		all = all[len(all)-lines:]
 	}
 	writeJSON(w, map[string]any{"name": name, "path": path, "lines": all})
+}
+
+// probeHost 把「实际监听地址」翻成「可连的探测地址」。
+//
+// 通配地址（0.0.0.0 / ::）不能直接连，换成同协议的回环；具体地址原样使用。
+// 空字符串表示调用方没有更具体的信息，回落到 127.0.0.1。
+func probeHost(preferred, fallback string) string {
+	host := strings.TrimSpace(preferred)
+	if host == "" {
+		host = strings.TrimSpace(fallback)
+	}
+	switch host {
+	case "", "0.0.0.0", "::", "[::]":
+		return "127.0.0.1"
+	}
+	return strings.Trim(host, "[]")
+}
+
+// webBindHost 取 -bind 里的主机部分。
+func webBindHost() string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(*flagBind))
+	if err != nil {
+		return ""
+	}
+	return host
+}
+
+// crushProbeHost 取 -crush-url 里的主机部分。
+func (a *app) crushProbeHost() string {
+	if a.crush == nil {
+		return ""
+	}
+	u, err := url.Parse(a.crush.BaseURL())
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // webPortHint / crushPortHint 给出端口，仅用于状态展示与探测。

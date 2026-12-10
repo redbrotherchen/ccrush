@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,9 +14,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"ccrush/internal/crushapi"
@@ -29,6 +32,10 @@ var (
 	flagNoAuth    = flag.Bool("no-auth", false, "disable password auth")
 	flagWorkspace = flag.String("workspace", "",
 		"preferred workspace path on the crush server (default: remember last used, then first non-/tmp one)")
+	// flagCrushBin / flagCrushDataDir 是引擎托管用的：不填就按「同目录的 crush」
+	// 和「不传 --data-dir」处理（交给 crush 自己按 XDG 规则挑）。
+	flagCrushBin     = flag.String("crush-bin", "", "crush engine binary (default: ./crush next to this executable)")
+	flagCrushDataDir = flag.String("crush-data-dir", "", "crush engine --data-dir (default: crush's own XDG rules)")
 )
 
 // app 承载全局状态。
@@ -60,6 +67,10 @@ type app struct {
 	// im 是 IM 消息桥（把 IM 入站消息交给 crush 的 agent，再把回复送回去）。
 	// 走的是 crush 的 session API，不是 MCP——理由见 im_bridge.go 顶部注释。
 	im *imBridge
+
+	// engine 托管 crush 引擎子进程（起/停/看护）。为 nil 表示本进程不管引擎。
+	// 为什么引擎归这里管，见 engine.go 顶部注释。
+	engine *engineManager
 }
 
 type stateFile struct {
@@ -141,11 +152,17 @@ func main() {
 	// 一上来就起轮询只会刷错误日志。
 	a.im = newIMBridge(a, newIMSessionStore(dataDir))
 	a.im.Restore()
-	// 这里**不再**起 re-claim 轮询。工作区由三步各管一段：
-	//   1. install_callback：安装/启动时 claim 一次，保证首个工作区可用；
-	//   2. ccrush：只在真正需要时按需补 claim（读列表为空、用户添加目录、
-	//      用户手动重载 crush），见 workspace_claim.go；
-	//   3. cmd/main 的 start/stop/status：完全不碰 claim，只管进程。
+	// 引擎托管：起/停/看护 crush 子进程。二进制或本机地址缺一个就不托管，
+	// 那时行为与旧版一致（只连外部引擎），见 engine.go 顶部注释。
+	a.engine = newEngineManager(a, *flagCrushBin)
+
+	// 这里**不再**起 re-claim 轮询。工作区由两步各管一段：
+	//   1. ccrush：拉起引擎后 claim 一次（`-workspace` 的默认目录 + state.json
+	//      里的授权清单），之后只在真正需要时按需补 claim（读列表为空、用户
+	//      添加目录、引擎崩溃被拉起之后），见 workspace_claim.go；
+	//   2. cmd/main 的 start/stop/status：完全不碰 claim，只管进程。
+	// 安装脚本也不再 claim：crush 的工作区注册表不持久化，安装期临时起一个
+	// crush、claim 完再杀掉，等于没做（详见 install_callback 第 6 节）。
 	// 定时轮询会把一次性启动动作变成永久后台写，日志被空转刷满。
 
 	mux := http.NewServeMux()
@@ -156,6 +173,29 @@ func main() {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	// 引擎的启动与看护放在后台：拉起要等健康，阻塞在这里会让面板在引擎
+	// 慢启动期间完全打不开——而那正是用户最想点开面板看状态的时刻。
+	bg, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go a.engine.ensureEngine(bg)
+	go a.engine.watchdog(bg)
+
+	// 收到 TERM 时先停引擎再退：不然 ccrush 被 `cmd/main stop` 收掉之后，
+	// 引擎会留成孤儿（Setpgid 已让它脱离本进程组，不会被一起打）。
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sig
+		bgCancel()
+		if err := a.engine.Stop(); err != nil {
+			log.Printf("停止 crush 引擎出错：%v", err)
+		}
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+
 	log.Printf("ccrush listening on http://%s (crush: %s, web: %s, auth: %v)", *flagBind, *flagCrush, a.webDir, !*flagNoAuth)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)

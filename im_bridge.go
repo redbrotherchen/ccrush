@@ -82,8 +82,15 @@ type imBridge struct {
 	cancel context.CancelFunc
 	// running 表示桥接是否已启动。
 	running bool
-	// lastErr 是最近的发送/接收错误，给状态接口看。
+	// lastErr 是最近的发送错误，给状态接口看。
+	//
+	// 【必须与连接错误分开】发送失败与长连接失败是两件事，清理时机完全不同：
+	// 发送错了要等下次发成功才该消失（用户申诉的正是这件事），而连接错了一次
+	// 重连成功就不成立了。混在一个 map 里，要么连接断了以后永远挂着一条旧错，
+	// 要么一次重连把刚发生的发送失败抹掉。
 	lastErr map[string]string
+	// lastConnErr 是最近一次长连接/长轮询失败的原因。重连开始即清，失败再写。
+	lastConnErr map[string]string
 	// seen 记录已处理过的入站消息（key = channel:msgID），用于去重。
 	//
 	// 【为什么必须有这一层】QQ/钉钉的网关长连在断线重连后会重放消息，
@@ -128,13 +135,14 @@ func (b *imBridge) alreadySeenLocked(id string) bool {
 // newIMBridge 创建桥接。渠道在 Start 时按当时的凭据构造。
 func newIMBridge(a *app, store *imSessionStore) *imBridge {
 	return &imBridge{
-		app:      a,
-		client:   &http.Client{Timeout: 60 * time.Second},
-		store:    store,
-		channels: map[string]imChannel{},
-		broken:   map[string]string{},
-		pending:  map[string]*imTurn{},
-		lastErr:  map[string]string{},
+		app:         a,
+		client:      &http.Client{Timeout: 60 * time.Second},
+		store:       store,
+		channels:    map[string]imChannel{},
+		broken:      map[string]string{},
+		pending:     map[string]*imTurn{},
+		lastErr:     map[string]string{},
+		lastConnErr: map[string]string{},
 	}
 }
 
@@ -151,6 +159,10 @@ func (b *imBridge) Reload() {
 func (b *imBridge) reloadLocked() {
 	b.channels = map[string]imChannel{}
 	b.broken = map[string]string{}
+	// 上一次的错误随旧渠道一起作废：凭据改了、渠道重建了，再展示旧错误
+	// 只会让人以为「新配置也不对」。（真机上就这么误报过一条陈旧的 100016。）
+	b.lastErr = map[string]string{}
+	b.lastConnErr = map[string]string{}
 
 	for _, name := range []string{"feishu", "dingtalk", "wecom", "qqbot", "weixin", "webhook"} {
 		cfg := b.app.security.channel(name)
@@ -457,12 +469,17 @@ func (b *imBridge) startPollers(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
+				// 【每次重连前清掉上一次的连接错误】
+				// poll 只在断线时返回，所以「重连之后一直不返回」意味着这一次已经
+				// 连上了。不在成功路径上清错，界面上就会一直挂着一条早已不成立的
+				// 旧错误（真机表现：连接明明活着，却一直显示 invalid appid or secret）。
+				b.clearConnErr(name)
 				err := poll(ctx)
 				if ctx.Err() != nil {
 					return
 				}
 				if err != nil {
-					b.recordErr(name, "连接失败："+err.Error())
+					b.recordConnErr(name, "连接失败："+err.Error())
 					// 失败后退避，避免刷屏打上游 / 服务端拒绝后疯狂重连。
 					select {
 					case <-ctx.Done():
@@ -605,16 +622,38 @@ func (b *imBridge) recordErr(channel, msg string) {
 	b.lastErr[channel] = msg
 }
 
-// clearErr 清掉错误。
+// clearErr 清掉发送错误。
 func (b *imBridge) clearErr(channel string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.lastErr, channel)
 }
 
+// recordConnErr 记下这一次长连接失败的原因。
+func (b *imBridge) recordConnErr(channel, msg string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.lastConnErr == nil {
+		b.lastConnErr = map[string]string{}
+	}
+	b.lastConnErr[channel] = msg
+}
+
+// clearConnErr 清掉长连接错误：重连开始就清，失败再写，所以它只描述「当前
+// 这一次连接」，不会变成历史遗留。
+func (b *imBridge) clearConnErr(channel string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.lastConnErr, channel)
+}
+
 // Describe 返回桥接状态，给 `/api/im/status` 用。
 //
 // 刻意不输出 peer id 与 token：只给渠道名、是否可回复、问题描述。
+//
+// `active` 的含义是「这个渠道构造出来了」（凭据齐全、适配器建成功），**不是**
+// 「长连接此刻活着」——后者在没有就绪回调前无法如实得知，写成「连着」就是
+// 撒谎。构造失败的渠道走下面的 broken 分支，active=false。
 func (b *imBridge) Describe() map[string]any {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -632,7 +671,9 @@ func (b *imBridge) Describe() map[string]any {
 			"reply_ready": ch.Outbound() != nil,
 			"active":      true,
 		}
-		if e, ok := b.lastErr[name]; ok {
+		if e, ok := b.lastConnErr[name]; ok {
+			item["last_error"] = e
+		} else if e, ok := b.lastErr[name]; ok {
 			item["last_error"] = e
 		}
 		chans = append(chans, item)
