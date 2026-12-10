@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"sort"
@@ -173,22 +174,71 @@ type modelsView struct {
 
 // readModelsView 读一次真实配置。读不到返回 nil，由调用方给出空壳
 // （前端据此显示「还没添加模型」，不阻塞聊天）。
+//
+// 「有时读不出」的两个真实原因都在这儿处理：
+//   - crush server 正在起/正在重载工作区时，ListWorkspaces 会短暂返回空表或
+//     连接被拒（它 reload 时会关掉监听）。重试一次就能过去，不必让用户看到
+//     一整张空 provider 表。
+//   - 配置读成功但 provider 表为空（冷启动还没挂载全局配置）同样值得再读一次。
+//
+// 都失败时回落到上一次读成功的那份（modelsCache）：设置页是**读写同一份表**的
+// 界面，空白表会让用户以为配置丢了，然后照着空表保存一次，真的把 provider 删掉。
 func (a *app) readModelsView(ctx context.Context) *modelsView {
-	wsID, _, err := a.workspace(ctx)
-	if err != nil {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return a.cachedModelsView()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		wsID, _, err := a.workspace(ctx)
+		if err != nil {
+			lastErr = err
+			// 工作区表空了多半是 crush 重启后没重新 claim：补一次再读。
+			if n := a.reclaimWorkspaces(ctx); n > 0 {
+				continue
+			}
+			break
+		}
+		cfg, err := a.crush.GetWorkspaceRawConfig(ctx, wsID)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		prov, model := a.selectedModel(ctx)
+		if prov == "" && model == "" {
+			a.mu.Lock()
+			prov, model = a.state.SelectedProv, a.state.SelectedModel
+			a.mu.Unlock()
+		}
+		view := &modelsView{
+			providers:        parseLLMProviders(cfg),
+			selectedProvider: prov,
+			selectedModel:    model,
+		}
+		a.mu.Lock()
+		a.modelsCache = view
+		a.mu.Unlock()
+		return view
+	}
+	if lastErr != nil {
+		log.Printf("读取模型配置失败（用上一次的结果兜底）：%v", lastErr)
+	}
+	return a.cachedModelsView()
+}
+
+// cachedModelsView 返回上一次读成功的模型视图（拷贝一份，免得调用方改到缓存）。
+func (a *app) cachedModelsView() *modelsView {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.modelsCache == nil {
 		return nil
 	}
-	cfg, err := a.crush.GetWorkspaceRawConfig(ctx, wsID)
-	if err != nil {
-		return nil
-	}
-	prov, model := a.selectedModel(ctx)
-	view := &modelsView{
-		providers:        parseLLMProviders(cfg),
-		selectedProvider: prov,
-		selectedModel:    model,
-	}
-	return view
+	cp := *a.modelsCache
+	cp.providers = append([]llmProvider(nil), a.modelsCache.providers...)
+	return &cp
 }
 
 // modelSpecFromConfig 把 crush 的 Model 结构折成前端那一份。

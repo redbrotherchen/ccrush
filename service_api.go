@@ -19,12 +19,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -97,7 +100,16 @@ type procInfo struct {
 }
 
 // serviceStatus 汇总两个进程与端口健康。
+//
+// Managed 表示「这两个进程由本应用的包生命周期脚本托管」——也就是真机上
+// （fnOS 的 fpk 安装形态）。普通 PC 上 ccrush 往往是 systemd 或终端手动起的，
+// 没有 cmd/main，此时 managed=false：**状态仍然有意义**（能看出 crush 在不在
+// 跑），但**按钮必须禁用**，因为点下去只会得到「找不到生命周期脚本」。
+//
+// 早先把这一整块挂在「设置 → CLI」页尾，于是 PC 用户点开 CLI 页就撞上这个
+// 报错——那正是这次要修的问题。
 type serviceStatus struct {
+	Managed   bool       `json:"managed"`
 	Running   bool       `json:"running"`
 	Procs     []procInfo `json:"procs"`
 	CrushURL  string     `json:"crush_url"`
@@ -173,29 +185,55 @@ func (a *app) collectStatus(ctx context.Context) serviceStatus {
 		Procs:     []procInfo{},
 		LogDir:    filepath.Join(pv, "logs"),
 		WebPort:   webPortHint(),
-		CrushPort: crushPortHint(),
+		CrushPort: a.crushPortHint(),
+	}
+	// managed 的判据就是脚本找不找得到：找得到才谈得上「由包托管」。
+	// 这里只 stat 一次，不执行脚本——status 接口必须廉价。
+	if _, err := a.scriptMain(); err == nil {
+		st.Managed = true
 	}
 	for _, name := range []string{"crush", "ccrush"} {
 		pid := readPID(pv, name)
 		st.Procs = append(st.Procs, procInfo{Name: name, PID: pid, Running: pidAlive(pid)})
 	}
 	// 端口探测比 pid 更接近用户感知：进程活着但没监听 = 用不了。
-	st.CrushOK = probeHTTP("http://127.0.0.1:"+strconv.Itoa(st.CrushPort)+"/v1/health", 1500*time.Millisecond)
-	st.WebOK = probeHTTP("http://127.0.0.1:"+strconv.Itoa(st.WebPort)+"/api/health", 1500*time.Millisecond)
+	//
+	// 两次探测并行发出：串行时最坏要 3 秒（两个 1.5s 都超时），而状态是轮询的，
+	// 串起来会把整页拖成「点了没反应」的观感。
+	crushURL := "http://127.0.0.1:" + strconv.Itoa(st.CrushPort) + "/v1/health"
+	webURL := "http://127.0.0.1:" + strconv.Itoa(st.WebPort) + "/api/health"
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		st.CrushOK = probeHTTP(ctx, crushURL, 1500*time.Millisecond)
+	}()
+	go func() {
+		defer wg.Done()
+		st.WebOK = probeHTTP(ctx, webURL, 1500*time.Millisecond)
+	}()
+	wg.Wait()
 	st.CrushURL = "http://127.0.0.1:" + strconv.Itoa(st.CrushPort)
 	st.Running = st.CrushOK && st.WebOK
 	return st
 }
 
+// healthClient 是探测专用的客户端：**必须带超时**。
+//
+// 以前用 http.DefaultClient（无超时），全靠 ctx 兜底：上游接了连接却永不回包
+// 时（进程卡在端口上就是这样），没有客户端超时就只能等 ctx；调用方若传了
+// context.Background()，那个请求会永远挂着，连接和 goroutine 都不释放。
+var healthClient = &http.Client{Timeout: 3 * time.Second}
+
 // probeHTTP 用 GET 探一次健康端点。
-func probeHTTP(url string, timeout time.Duration) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func probeHTTP(ctx context.Context, url string, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return false
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := healthClient.Do(req)
 	if err != nil {
 		return false
 	}
@@ -216,6 +254,19 @@ func (a *app) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	script, ok := serviceAction[action]
 	if !ok {
 		writeErr(w, "不支持的操作："+action, http.StatusNotFound)
+		return
+	}
+	// 没有生命周期脚本就**不要假装执行**：runMain 会以「找不到 cmd/main」失败，
+	// 前端只会看到一句没头没尾的错误。这里明确说清「这台机器上进程不归我管」，
+	// 并给出真正能用的那条命令。
+	if _, err := a.scriptMain(); err != nil {
+		writeJSONStatus(w, map[string]any{
+			"error": "当前不是 fnOS 应用包部署：crush 与 ccrush 由系统服务托管，面板无法启停。" +
+				"请在终端执行 systemctl --user restart crush-server.service，" +
+				"或手动重启对应进程。",
+			"action": action,
+			"status": a.collectStatus(r.Context()),
+		}, http.StatusConflict)
 		return
 	}
 	out, err := a.runMain(r.Context(), script)
@@ -291,21 +342,51 @@ func (a *app) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"name": name, "path": path, "lines": all})
 }
 
-// webPortHint / crushPortHint 从环境或默认值给出端口，仅用于状态展示与探测。
+// webPortHint / crushPortHint 给出端口，仅用于状态展示与探测。
+//
+// 优先级：环境变量（包生命周期脚本注入，真机上最可靠）→ **本进程实际用的端口**
+// → 包的默认值。
+//
+// 第二步是普通 PC 上必须的：那边 CCRUSH_* 一个都没有，ccrush 常跑在 8090、
+// crush 在 18730。只看默认值会把两个探测全打成「未运行」，而进程其实好好的
+// ——状态页最不该说谎的地方就是这一行。
 func webPortHint() int {
 	if v := strings.TrimSpace(os.Getenv("CCRUSH_WEB_PORT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n
 		}
 	}
+	if n := portOfAddr(*flagBind); n > 0 {
+		return n
+	}
 	return 18090
 }
 
-func crushPortHint() int {
+// crushPortHint 同理，从 -crush-url 的实际值取端口。
+func (a *app) crushPortHint() int {
 	if v := strings.TrimSpace(os.Getenv("CCRUSH_CRUSH_PORT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n
 		}
 	}
+	if a.crush != nil {
+		if u, err := url.Parse(a.crush.BaseURL()); err == nil {
+			if n := portOfAddr(u.Host); n > 0 {
+				return n
+			}
+		}
+	}
 	return 18089
+}
+
+// portOfAddr 从 "host:port" 里取端口；取不到返回 0。
+func portOfAddr(addr string) int {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return 0
+	}
+	if n, err := strconv.Atoi(portStr); err == nil && n > 0 {
+		return n
+	}
+	return 0
 }

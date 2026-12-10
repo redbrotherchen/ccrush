@@ -184,28 +184,6 @@ func (c *Client) ListFileTrackerFiles(ctx context.Context, wsID, sid string) ([]
 	return files, nil
 }
 
-// GetPermissionsSkip returns whether the workspace skips permission
-// requests (skip=true 即自主模式)。
-func (c *Client) GetPermissionsSkip(ctx context.Context, wsID string) (bool, error) {
-	var resp struct {
-		Skip bool `json:"skip"`
-	}
-	path := "/v1/workspaces/" + wsID + "/permissions/skip"
-	if err := c.do(ctx, http.MethodGet, path, nil, &resp, http.StatusOK); err != nil {
-		return false, err
-	}
-	return resp.Skip, nil
-}
-
-// SetPermissionsSkip sets whether the workspace skips permission requests.
-// The change takes effect immediately on the server.
-func (c *Client) SetPermissionsSkip(ctx context.Context, wsID string, skip bool) error {
-	body := struct {
-		Skip bool `json:"skip"`
-	}{Skip: skip}
-	return c.do(ctx, http.MethodPost, "/v1/workspaces/"+wsID+"/permissions/skip", body, nil, http.StatusOK)
-}
-
 // GetAgentInfo returns the workspace agent's busy/ready state and its
 // current model configuration.
 func (c *Client) GetAgentInfo(ctx context.Context, wsID string) (AgentInfo, error) {

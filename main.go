@@ -48,6 +48,11 @@ type app struct {
 
 	state stateFile
 
+	// modelsCache 是最近一次成功读到的模型视图（provider 表 + 选中项）。
+	// 「设置 → 大模型」是读写同一份表的界面：读失败时返回空白表会让用户以为
+	// 配置丢了，照着空表保存一次就真的把 provider 删掉。所以读失败用这份兜底。
+	modelsCache *modelsView
+
 	// security 是 IM 渠道凭据的独立存储（`.security.json`，0600）。
 	// 与 state.json 分开的理由见 security.go 顶部注释。
 	security *securityStore
@@ -91,6 +96,12 @@ type stateFile struct {
 	// 都得先退出再重新登录，否则界面停在鉴权页、看起来像「Cookie 过期」。
 	// 落到 state.json（0600）之后，登录一次能一直用到过期。
 	AccessTokens map[string]string `json:"access_tokens,omitempty"`
+	// 通用页那三项界面偏好。crush 自己的配置里没有对应字段，早先 settingsPayload
+	// 直接返回常量（locale 恒 "zh"、font_size 恒 14），PUT 上来的值被静默丢掉，
+	// 回读又变回默认——用户看到的就是「语言/字号保存不上」。
+	Locale       string `json:"locale,omitempty"`
+	FontSize     int    `json:"font_size,omitempty"`
+	TitleCadence string `json:"title_cadence,omitempty"`
 }
 
 func main() {
@@ -159,6 +170,16 @@ func (a *app) loadState() {
 	}
 	if a.state.PermissionMode == "" {
 		a.state.PermissionMode = "default"
+	}
+	// 旧 state.json 里没有这三项：补默认值，别让接口回空串让前端再兜一次。
+	if a.state.Locale == "" {
+		a.state.Locale = "zh"
+	}
+	if a.state.FontSize <= 0 {
+		a.state.FontSize = 15
+	}
+	if a.state.TitleCadence == "" {
+		a.state.TitleCadence = "first-prompt"
 	}
 }
 
@@ -339,6 +360,15 @@ func (a *app) routes(mux *http.ServeMux) {
 			a.handleServiceAction(w, r)
 		}
 	}))
+	// 工作区运行时：MCP / 技能 / LSP / 主题 / 权限模式，以及 config/set 单键写入
+	// （见 runtime.go）。逐项读写，与 /api/settings 的整体替换语义分开。
+	mux.HandleFunc("/api/runtime", g(a.handleRuntime))
+	mux.HandleFunc("/api/runtime/config", g(a.handleRuntimeConfig))
+	mux.HandleFunc("/api/runtime/permission", g(a.handleRuntimePermission))
+	mux.HandleFunc("/api/runtime/mcp", g(a.handleRuntimeMcp))
+	mux.HandleFunc("/api/runtime/skills", g(a.handleRuntimeSkill))
+	mux.HandleFunc("/api/runtime/theme", g(a.handleRuntimeTheme))
+	mux.HandleFunc("/api/runtime/lsps/", g(a.handleRuntimeLsps))
 	// IM 渠道凭据：GET 掩码 / PUT 保存（见 security.go）
 	mux.HandleFunc("/api/security", g(a.handleSecurity))
 	// IM 消息桥：状态 / 启停 / 渠道回调（见 im_api.go）

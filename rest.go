@@ -123,6 +123,21 @@ func (a *app) settingsPayload(ctx context.Context, mean *modelsView) map[string]
 		sel["provider"] = mean.selectedProvider
 		sel["model"] = mean.selectedModel
 	}
+	// 这三项是 ccrush 自己的界面偏好（crush 没有对应配置），存在 state.json。
+	// 早先这里返回常量，PUT 上来的值被静默丢掉、回读又变回默认——用户看到的
+	// 就是「语言/字号/标题节奏保存不上」。
+	a.mu.Lock()
+	locale, fontSize, cadence := a.state.Locale, a.state.FontSize, a.state.TitleCadence
+	a.mu.Unlock()
+	if locale == "" {
+		locale = "zh"
+	}
+	if fontSize <= 0 {
+		fontSize = 15
+	}
+	if cadence == "" {
+		cadence = "first-prompt"
+	}
 	return map[string]any{
 		"providers":                    providers,
 		"selected":                     sel,
@@ -130,11 +145,11 @@ func (a *app) settingsPayload(ctx context.Context, mean *modelsView) map[string]
 		"sandbox_enabled":              false,
 		"auto_compact_window":          "",
 		"disable_unknown_model_window": true,
-		"locale":                       "zh",
-		"font_size":                    14,
+		"locale":                       locale,
+		"font_size":                    fontSize,
 		"idle_minutes":                 10,
 		"max_sessions":                 8,
-		"title_cadence":                "first-prompt",
+		"title_cadence":                cadence,
 		"path":                         a.statePath(),
 	}
 }
@@ -153,12 +168,49 @@ func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 			Effort   string `json:"effort"`
 		} `json:"selected"`
 		PermissionMode *string `json:"permission_mode"`
+		// 界面偏好三项（通用页）：crush 没有对应配置，落 ccrush 自己的 state.json。
+		Locale       *string `json:"locale"`
+		FontSize     *int    `json:"font_size"`
+		TitleCadence *string `json:"title_cadence"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, "请求体格式错误", http.StatusBadRequest)
 		return
 	}
 	ctx := r.Context()
+
+	// 界面偏好先落盘：它们与 crush 无关，不能因为后面 provider/model 那一段
+	// 报错就整条请求一起丢掉（那会让「改语言」莫名其妙失败）。
+	prefsChanged := false
+	a.mu.Lock()
+	if body.Locale != nil {
+		if v := strings.TrimSpace(*body.Locale); v == "zh" || v == "en" {
+			a.state.Locale = v
+			prefsChanged = true
+		}
+	}
+	if body.FontSize != nil {
+		// 与前端 clampFont 同口径：12–20。越界的值一律折进区间，而不是拒绝。
+		size := *body.FontSize
+		if size < 12 {
+			size = 12
+		}
+		if size > 20 {
+			size = 20
+		}
+		a.state.FontSize = size
+		prefsChanged = true
+	}
+	if body.TitleCadence != nil {
+		if v := strings.TrimSpace(*body.TitleCadence); v == "first-prompt" || v == "every-prompt" {
+			a.state.TitleCadence = v
+			prefsChanged = true
+		}
+	}
+	a.mu.Unlock()
+	if prefsChanged {
+		a.saveState()
+	}
 
 	// 提供商表是整体替换语义：前端会把「编辑后的全量数组」交上来。
 	// 只有显式带上这个字段才动配置，只改 permission_mode 的请求不会误清空。

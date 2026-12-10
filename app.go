@@ -172,15 +172,67 @@ func modelLabel(m modelEntry) string {
 	return m.ID
 }
 
-// permissionMode 返回前端可见的权限档位（claude 语义 ↔ crush skip 布尔）。
+// crushPermissionModes 是上游认的四个权限模式。
+//
+// 上游对**非法值也回 200 并静默不改**（实测 mode=bogus → 200，读回仍是
+// normal），所以这里必须先白名单过滤，不能靠状态码判断成败。
+var crushPermissionModes = map[string]bool{
+	"normal":   true,
+	"yolo":     true,
+	"plan":     true,
+	"sysadmin": true,
+}
+
+// modeToCrush 把前端的 claude 语义档位折成 crush 的权限模式。
+//
+// 折叠规则与 crush 自身的能力对齐：
+//   - bypassPermissions / dontAsk → yolo（跳过全部审批）
+//   - plan → plan（只给方案不动手）
+//   - readOnly / workspaceEdit / acceptEdits / default → normal
+//
+// 后一组统一折到 normal 是**如实**的：crush 没有「工作区内免审批」这一档，
+// 界面上那两档在 crush 后端下的真实表现就是「每步都问」。宁可让行为保守，
+// 也不能把 normal 说成 workspaceEdit。
+func modeToCrush(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "bypasspermissions", "dontask", "yolo":
+		return "yolo"
+	case "plan":
+		return "plan"
+	case "sysadmin":
+		return "sysadmin"
+	default:
+		return "normal"
+	}
+}
+
+// modeFromCrush 是 modeToCrush 的反向折叠，供界面显示。
+func modeFromCrush(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "yolo":
+		return "bypassPermissions"
+	case "plan":
+		return "plan"
+	case "sysadmin":
+		return "bypassPermissions"
+	default:
+		return "default"
+	}
+}
+
+// permissionMode 返回前端可见的权限档位。
+//
+// 真相在 crush 那边：读工作区详情里的 permission_mode。读不到才退回本地
+// state.json 记住的值——上游连不上时界面至少还能显示出「上次是什么」。
+//
+// 早先这里打的是 /permissions/skip，那个端点**根本不存在**（实测 GET/POST 都是
+// 404，新版本改成了 permissions/mode），所以权限开关一直是坏的：界面上切换
+// 成功、进程里什么都没变。
 func (a *app) permissionMode(ctx context.Context) string {
 	wsID, _, err := a.workspace(ctx)
 	if err == nil {
-		if skip, err := a.crush.GetPermissionsSkip(ctx, wsID); err == nil {
-			if skip {
-				return "bypassPermissions"
-			}
-			return "default"
+		if mode, err := a.crush.GetPermissionMode(ctx, wsID); err == nil && mode != "" {
+			return modeFromCrush(mode)
 		}
 	}
 	a.mu.Lock()
@@ -191,23 +243,24 @@ func (a *app) permissionMode(ctx context.Context) string {
 	return a.state.PermissionMode
 }
 
-// setPermissionMode 把前端的档位映射到 crush：只有 bypassPermissions 等价
-// 于 skip=true，其余一律退回询问模式（crush 没有 acceptEdits/plan 中间档）。
+// setPermissionMode 把前端的档位写进 crush。
+//
+// 写成功后顺手记一份到 state.json：crush server 重启会把工作区权限重置回
+// normal，本地这份是界面在连不上上游时能显示的最后已知值。
 func (a *app) setPermissionMode(ctx context.Context, mode string) error {
 	wsID, _, err := a.workspace(ctx)
 	if err != nil {
 		return err
 	}
-	skip := strings.EqualFold(mode, "bypassPermissions")
-	if err := a.crush.SetPermissionsSkip(ctx, wsID, skip); err != nil {
+	want := modeToCrush(mode)
+	if !crushPermissionModes[want] {
+		return fmt.Errorf("不支持的权限模式：%s", mode)
+	}
+	if err := a.crush.SetPermissionMode(ctx, wsID, want); err != nil {
 		return err
 	}
 	a.mu.Lock()
-	if skip {
-		a.state.PermissionMode = "bypassPermissions"
-	} else {
-		a.state.PermissionMode = "default"
-	}
+	a.state.PermissionMode = modeFromCrush(want)
 	a.mu.Unlock()
 	a.saveState()
 	return nil

@@ -2,11 +2,16 @@ package crushapi
 
 import "encoding/json"
 
-// Workspace is a crush server workspace. Only the id and path are used by
-// the web shell; the upstream proto.Workspace carries more fields.
+// Workspace is a crush server workspace. The web shell uses the id, the
+// path and the permission mode; the upstream proto.Workspace carries more
+// fields.
+//
+// PermissionMode 取值 normal|yolo|plan|sysadmin。这是**唯一**的读法：
+// GET /v1/workspaces/{id}/permissions/mode 实测 405（那个路径只允许 POST）。
 type Workspace struct {
-	ID   string `json:"id"`
-	Path string `json:"path"`
+	ID             string `json:"id"`
+	Path           string `json:"path"`
+	PermissionMode string `json:"permission_mode,omitempty"`
 }
 
 // Session is a chat session. Field set mirrors proto.Session (see

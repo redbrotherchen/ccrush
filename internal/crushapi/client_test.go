@@ -75,8 +75,20 @@ func allMethodCalls() []methodCall {
 		{"AnswerQuestions", func(c *Client) error { return c.AnswerQuestions(ctx, "ws1", QuestionAnswer{}) }},
 		{"CancelQuestions", func(c *Client) error { return c.CancelQuestions(ctx, "ws1", "b1") }},
 		{"ListFileTrackerFiles", func(c *Client) error { _, err := c.ListFileTrackerFiles(ctx, "ws1", "s1"); return err }},
-		{"GetPermissionsSkip", func(c *Client) error { _, err := c.GetPermissionsSkip(ctx, "ws1"); return err }},
-		{"SetPermissionsSkip", func(c *Client) error { return c.SetPermissionsSkip(ctx, "ws1", true) }},
+		{"GetPermissionMode", func(c *Client) error { _, err := c.GetPermissionMode(ctx, "ws1"); return err }},
+		{"SetPermissionMode", func(c *Client) error { return c.SetPermissionMode(ctx, "ws1", "yolo") }},
+		{"GetWorkspace", func(c *Client) error { _, err := c.GetWorkspace(ctx, "ws1"); return err }},
+		{"ListMcpStates", func(c *Client) error { _, err := c.ListMcpStates(ctx, "ws1"); return err }},
+		{"GetMcpDisabled", func(c *Client) error { _, err := c.GetMcpDisabled(ctx, "ws1"); return err }},
+		{"SetMcpDisabled", func(c *Client) error { return c.SetMcpDisabled(ctx, "ws1", "m1", true) }},
+		{"ListWorkspaceSkills", func(c *Client) error { _, err := c.ListWorkspaceSkills(ctx, "ws1"); return err }},
+		{"GetSkillsDisabled", func(c *Client) error { _, err := c.GetSkillsDisabled(ctx, "ws1"); return err }},
+		{"SetSkillDisabled", func(c *Client) error { return c.SetSkillDisabled(ctx, "ws1", "s1", true) }},
+		{"ListLsps", func(c *Client) error { _, err := c.ListLsps(ctx, "ws1"); return err }},
+		{"StartLsps", func(c *Client) error { return c.StartLsps(ctx, "ws1", "/tmp") }},
+		{"StopLsps", func(c *Client) error { return c.StopLsps(ctx, "ws1") }},
+		{"GetTheme", func(c *Client) error { _, err := c.GetTheme(ctx, "ws1"); return err }},
+		{"SetTheme", func(c *Client) error { return c.SetTheme(ctx, "ws1", nil) }},
 		{"GetAgentInfo", func(c *Client) error { _, err := c.GetAgentInfo(ctx, "ws1"); return err }},
 		{"GetProviders", func(c *Client) error { _, err := c.GetProviders(ctx, "ws1"); return err }},
 		{"SetModel", func(c *Client) error {
@@ -485,59 +497,129 @@ func TestListFileTrackerFiles(t *testing.T) {
 	}
 }
 
-func TestGetPermissionsSkip(t *testing.T) {
-	t.Run("true", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			want := "/v1/workspaces/ws1/permissions/skip"
-			if r.Method != http.MethodGet || r.URL.Path != want {
-				t.Errorf("got %s %s, want GET %s", r.Method, r.URL.Path, want)
-			}
-			_, _ = w.Write([]byte(`{"skip":true}`))
-		}))
-		defer srv.Close()
+func TestGetPermissionMode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 权限模式没有独立 GET：只能读工作区详情。
+		// GET /permissions/mode 实测 405，走那条路会永远失败。
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/workspaces/ws1" {
+			t.Errorf("got %s %s, want GET /v1/workspaces/ws1", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"id":"ws1","path":"/work","permission_mode":"yolo"}`))
+	}))
+	defer srv.Close()
 
-		skip, err := New(srv.URL).GetPermissionsSkip(context.Background(), "ws1")
-		if err != nil {
-			t.Fatalf("GetPermissionsSkip() error = %v", err)
-		}
-		if !skip {
-			t.Error("skip = false, want true")
-		}
-	})
-
-	t.Run("false", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"skip":false}`))
-		}))
-		defer srv.Close()
-
-		skip, err := New(srv.URL).GetPermissionsSkip(context.Background(), "ws1")
-		if err != nil {
-			t.Fatalf("GetPermissionsSkip() error = %v", err)
-		}
-		if skip {
-			t.Error("skip = true, want false")
-		}
-	})
+	mode, err := New(srv.URL).GetPermissionMode(context.Background(), "ws1")
+	if err != nil {
+		t.Fatalf("GetPermissionMode() error = %v", err)
+	}
+	if mode != "yolo" {
+		t.Errorf("mode = %q, want yolo", mode)
+	}
 }
 
-func TestSetPermissionsSkip(t *testing.T) {
+func TestSetPermissionMode(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		want := "/v1/workspaces/ws1/permissions/skip"
+		want := "/v1/workspaces/ws1/permissions/mode"
 		if r.Method != http.MethodPost || r.URL.Path != want {
 			t.Errorf("got %s %s, want POST %s", r.Method, r.URL.Path, want)
 		}
 		body := decodeBody(t, r)
-		if len(body) != 1 || body["skip"] != true {
-			t.Errorf("request body = %v, want exactly {\"skip\":true}", body)
+		if len(body) != 1 || body["mode"] != "yolo" {
+			t.Errorf("request body = %v, want exactly {\"mode\":\"yolo\"}", body)
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
-	if err := New(srv.URL).SetPermissionsSkip(context.Background(), "ws1", true); err != nil {
-		t.Fatalf("SetPermissionsSkip() error = %v", err)
+	if err := New(srv.URL).SetPermissionMode(context.Background(), "ws1", "yolo"); err != nil {
+		t.Fatalf("SetPermissionMode() error = %v", err)
 	}
+}
+
+func TestRuntimeEndpoints(t *testing.T) {
+	t.Run("mcp disabled toggle", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			want := "/v1/workspaces/ws1/mcp/disabled"
+			if r.URL.Path != want {
+				t.Errorf("path = %s, want %s", r.URL.Path, want)
+			}
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(`["alpha"]`))
+				return
+			}
+			body := decodeBody(t, r)
+			if body["name"] != "beta" || body["disabled"] != true {
+				t.Errorf("body = %v, want name=beta disabled=true", body)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		c := New(srv.URL)
+		off, err := c.GetMcpDisabled(context.Background(), "ws1")
+		if err != nil || len(off) != 1 || off[0] != "alpha" {
+			t.Fatalf("GetMcpDisabled() = %v, %v", off, err)
+		}
+		if err := c.SetMcpDisabled(context.Background(), "ws1", "beta", true); err != nil {
+			t.Fatalf("SetMcpDisabled() error = %v", err)
+		}
+	})
+
+	t.Run("lsp stop has no body", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			want := "/v1/workspaces/ws1/lsps/stop"
+			if r.Method != http.MethodPost || r.URL.Path != want {
+				t.Errorf("got %s %s, want POST %s", r.Method, r.URL.Path, want)
+			}
+			if r.ContentLength > 0 {
+				t.Errorf("ContentLength = %d, want 0", r.ContentLength)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		if err := New(srv.URL).StopLsps(context.Background(), "ws1"); err != nil {
+			t.Fatalf("StopLsps() error = %v", err)
+		}
+	})
+
+	t.Run("lsp start sends path", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/workspaces/ws1/lsps/start" {
+				t.Errorf("path = %s", r.URL.Path)
+			}
+			if body := decodeBody(t, r); body["path"] != "/work" {
+				t.Errorf("body = %v, want path=/work", body)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		if err := New(srv.URL).StartLsps(context.Background(), "ws1", "/work"); err != nil {
+			t.Fatalf("StartLsps() error = %v", err)
+		}
+	})
+
+	t.Run("theme wraps value", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(`{"theme":{"base":"dark"}}`))
+				return
+			}
+			body := decodeBody(t, r)
+			inner, ok := body["theme"].(map[string]any)
+			if !ok || inner["base"] != "light" {
+				t.Errorf("body = %v, want theme.base=light", body)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		c := New(srv.URL)
+		raw, err := c.GetTheme(context.Background(), "ws1")
+		if err != nil || !strings.Contains(string(raw), "dark") {
+			t.Fatalf("GetTheme() = %s, %v", raw, err)
+		}
+		if err := c.SetTheme(context.Background(), "ws1", map[string]any{"base": "light"}); err != nil {
+			t.Fatalf("SetTheme() error = %v", err)
+		}
+	})
 }
 
 func TestGetAgentInfo(t *testing.T) {
