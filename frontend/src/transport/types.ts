@@ -1131,14 +1131,29 @@ export interface ServiceProc {
 /**
  * 「设置 → 服务」的状态快照。
  *
- * `managed` 表示这两个进程由本应用的包生命周期脚本托管（真机上 fnOS 的 fpk
- * 安装形态）。普通 PC 上 ccrush 往往是 systemd 或终端手动起的，此时
- * `managed: false`：状态仍然有意义（能看出 crush 在不在跑），但启停按钮必须
- * 禁用——点下去只会得到「找不到生命周期脚本」。
+ * 三个能力位各有含义，**不要当成同一个东西合并**（它们决定不同按钮）：
+ *
+ * - `engine_managed`：后端能不能托管引擎（二进制找得到、且引擎在本机）。
+ *   为 false 时启动 / 停止 / 重载三个按钮必须禁用——点下去只会得到
+ *   「找不到可托管的 crush 引擎二进制」。
+ * - `engine_owned`：引擎此刻确实是本服务拉起来的。为 false 而
+ *   `engine_managed` 为 true，说明引擎由别人托管（systemd、终端），状态可看
+ *   但不能停——那不是我们的进程。
+ *
+ * 旧字段 `managed` 保留，含义是「至少有一个动作能做」，用来决定要不要显示
+ * 「这台机器上不归我管」那句总提示。缺省（老后端不返回）时按可用处理。
+ *
+ * 这里没有 `restartable`：重启 ccrush 自己会让发起请求的连接先断，启动步骤
+ * 永远跑不到（`exec.CommandContext` 的子进程随请求 ctx 一起被杀）。所以面板
+ * 不提供重启，重启走应用中心或 systemctl。
  */
 export interface ServiceStatus {
-  /** 进程由包托管（真机 fpk 形态）。为 false 时只读状态、不给按钮。 */
+  /** 至少有一类动作可用。为 false 时整块按钮禁用并显示原因。 */
   managed?: boolean;
+  /** 后端能否托管引擎（决定启动 / 停止 / 重载是否可用）。 */
+  engine_managed?: boolean;
+  /** 引擎是由本服务拉起来的（决定停止是否可用）。 */
+  engine_owned?: boolean;
   /** 两个端口都回健康。这是唯一可信的「能用」判定。 */
   running: boolean;
   procs: ServiceProc[];
@@ -1152,7 +1167,7 @@ export interface ServiceStatus {
   log_dir: string;
   /** 刚刚执行的动作名，仅动作响应里有。 */
   action?: string;
-  /** 动作的输出（脚本原样回传），失败时就是唯一线索。 */
+  /** 动作的输出，失败时就是唯一线索。 */
   output?: string;
 }
 

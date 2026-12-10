@@ -7,8 +7,13 @@
 import { apiFetch } from "../lib/runtime";
 import type { ServiceActionReply, ServiceStatus } from "./types";
 
-/** 允许的四个动作；与后端 `serviceAction` 白名单一一对应。 */
-export type ServiceAction = "start" | "stop" | "restart" | "reload";
+/**
+ * 允许的三个动作；与后端 `engineAction` 白名单一一对应。
+ *
+ * 没有 restart：重启 ccrush 自己会让发起请求的连接先断，随后启动步骤永远
+ * 跑不到（子进程随请求 ctx 一起被杀）。重启请走应用中心或 systemctl。
+ */
+export type ServiceAction = "start" | "stop" | "reload";
 
 /** 查一次状态。失败时抛错，由调用方决定是否显示。 */
 export function fetchServiceStatus(): Promise<ServiceStatus> {

@@ -5,14 +5,16 @@
 // 是有用的诊断信息（能看出 crush 在不在跑），所以不删——挪到独立页签，并在
 // 后端说明「这台机器上不归我管」时把按钮禁用、把原因写在最上面。
 //
-// 职责边界：两个进程在真机上由包的 `cmd/main` 托管，页面这边只转发动作、显示
-// 状态——不自己认 pid 文件，也不拼命令行。那是唯一实现那一侧的职责。
+// 职责边界：页面只转发动作、显示状态——不自己认 pid 文件，也不拼命令行。
+// 引擎（crush）由 ccrush 后端托管，所以三个按钮打的全是引擎：启动 / 停止 /
+// 重载。**面板不提供重启 ccrush 自己**——那会让发起请求的连接先断，随后的
+// 启动步骤永远跑不到。重启走应用中心或 systemctl。
 
 import { useEffect } from "react";
 import { useT } from "../../../lib/i18n";
 import { useServiceStore } from "../../../store/useServiceStore";
 import { Button } from "../../common/Button";
-import { IconAlert, IconCheck, IconRefresh, IconRetry, IconSpark, IconStop } from "../../common/Icons";
+import { IconAlert, IconCheck, IconRefresh, IconSpark, IconStop } from "../../common/Icons";
 import { Section, SettingRow, SettingRows } from "./Section";
 import { StatusPill } from "./StatusPill";
 
@@ -29,10 +31,17 @@ export function ServiceSettingsPage() {
     void loadService();
   }, [loadService]);
 
-  // managed === false 是「跑起来了但进程不归本应用管」。undefined 时按可用处理：
-  // 老后端不返回这个字段，那种情况下按钮原本就是能用的。
+  // 按钮可用性分两个判据，**不要再合并成一个 disabled**：
+  //   - engine_managed：后端能不能托管引擎（二进制找得到、且引擎在本机），
+  //     决定启动 / 停止 / 重载能不能点。
+  //   - engine_owned：引擎此刻确实是本服务拉起来的，决定「停止」能不能点；
+  //     否则那只是别人的进程，不该被杀。
+  // 两个字段都按「undefined 视为可用」处理：老后端不返回它们，那种情况下
+  // 按钮原本就是能用的，误禁用比误放开更伤——用户会以为功能坏了。
   const notManaged = svc?.managed === false;
-  const disabled = !!svcBusy || notManaged;
+  const engineCapable = svc?.engine_managed !== false;
+  const engineOwned = svc?.engine_owned !== false;
+  const busy = !!svcBusy;
 
   return (
     <div className="mx-auto max-w-2xl">
@@ -51,8 +60,8 @@ export function ServiceSettingsPage() {
       </div>
       <p className="mt-1 text-[11px] leading-relaxed text-muted">
         {t(
-          "Web 控制台与编码代理两个进程。真机上崩溃或改完配置后可以在这里直接拉起，不需要重启整个应用。",
-          "The web console and the coding agent. On an installed package you can restart them here after a crash or a config change, without restarting the whole app.",
+          "Web 控制台与编码代理两个进程。编码代理崩溃或改完配置后可以在这里直接重载，当前页面不会断。",
+          "The web console and the coding agent. If the agent crashes or after a config change you can reload it here; this page stays connected.",
         )}
       </p>
 
@@ -63,11 +72,11 @@ export function ServiceSettingsPage() {
           </span>
           <p className="text-[11px] leading-relaxed text-muted">
             {t(
-              "当前不是 fnOS 应用包部署：这两个进程由系统服务托管，面板无法启停。下面只显示状态；需要重启请在终端执行 ",
-              "This is not a fnOS package install: the processes are managed by the system service, so the panel cannot start or stop them. Status below is read-only; restart from a terminal with ",
+              "当前不是 fnOS 应用包部署：面板管不了这两个进程，下面只显示状态。需要重启请在终端执行 ",
+              "This is not a fnOS package install: the panel cannot manage these processes, so status below is read-only. Restart from a terminal with ",
             )}
             <code className="rounded bg-panel-strong px-1 py-0.5 font-mono text-[10.5px] text-ink-2">
-              systemctl --user restart crush-server.service
+              systemctl --user restart ccrush.service
             </code>
           </p>
         </div>
@@ -112,16 +121,19 @@ export function ServiceSettingsPage() {
           <SettingRow
             title={t("控制", "Controls")}
             desc={
-              notManaged
-                ? t("这些进程不归本应用管理，按钮已禁用。", "These processes are not managed by this app, so the buttons are disabled.")
+              !engineCapable
+                ? t(
+                    "这台机器上的进程不归本应用管理：找不到引擎二进制。下面只显示状态。",
+                    "These processes are not managed by this app here: no engine binary was found. Status below is read-only.",
+                  )
                 : svc?.running
                   ? t(
-                      "重载只重启编码代理并重新认领工作区，当前页面不会断；重启会连本页面一起换掉。",
-                      "Reload restarts the agent and re-claims workspaces without dropping this page; restart replaces this page too.",
+                      "重载只重启编码代理并重新认领工作区，当前页面不会断。重启 ccrush 本身请走应用中心或终端。",
+                      "Reload restarts the agent and re-claims workspaces without dropping this page. To restart the console itself, use the app center or a terminal.",
                     )
                   : t(
-                      "启动会按顺序拉起两个进程，编码代理健康后才起 Web 控制台。",
-                      "Start brings both up in order, waiting for the agent to be healthy before the console.",
+                      "启动会先拉起编码代理，等它健康后再起 Web 控制台。",
+                      "Start brings the agent up first, then the console once the agent is healthy.",
                     )
             }
           >
@@ -132,7 +144,7 @@ export function ServiceSettingsPage() {
                     variant="secondary"
                     size="sm"
                     icon={<IconRefresh size={13} />}
-                    disabled={disabled}
+                    disabled={busy || !engineCapable}
                     onClick={() => void runService("reload")}
                   >
                     {t("重载", "Reload")}
@@ -140,17 +152,8 @@ export function ServiceSettingsPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    icon={<IconRetry size={13} />}
-                    disabled={disabled}
-                    onClick={() => void runService("restart")}
-                  >
-                    {t("重启", "Restart")}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
                     icon={<IconStop size={13} />}
-                    disabled={disabled}
+                    disabled={busy || !engineCapable || !engineOwned}
                     onClick={() => void runService("stop")}
                   >
                     {t("停止", "Stop")}
@@ -161,19 +164,29 @@ export function ServiceSettingsPage() {
                   variant="primary"
                   size="sm"
                   icon={<IconSpark size={13} />}
-                  disabled={disabled}
+                  disabled={busy || !engineCapable}
                   onClick={() => void runService("start")}
                 >
                   {t("启动", "Start")}
                 </Button>
               )}
             </div>
+            {/* 引擎不是本服务拉起来的：能看能重载，但不能停——那是别人的进程。 */}
+            {svc?.running && engineCapable && !engineOwned && (
+              <p className="mt-2 text-[10.5px] leading-relaxed text-muted">
+                {t(
+                  "编码代理不是由本服务启动的（可能来自系统服务或终端），因此不提供「停止」：杀掉别人的进程不属于本应用的职责。",
+                  "The agent was not started by this service (systemd or a terminal, most likely), so Stop is hidden: killing someone else's process is not this app's job.",
+                )}
+              </p>
+            )}
           </SettingRow>
         </SettingRows>
       </Section>
 
-      {/* 失败原因与脚本原话都显示出来：只说「失败了」等于没说，
-          cmd/main 的输出才是唯一能定位问题的那一行。 */}
+      {/* 失败原因与原始输出都显示出来：只说「失败了」等于没说。
+          引擎动作的 -crush-bin / -crush-data-dir 是什么、端口被谁占着，
+          这些细节只在这段输出里。 */}
       {svcError && <p className="mt-2 break-words text-[10.5px] leading-relaxed text-warn">{svcError}</p>}
       {svcOutput && (
         <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-panel p-2 font-mono text-[10px] leading-relaxed text-muted">

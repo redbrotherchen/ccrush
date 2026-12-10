@@ -195,7 +195,7 @@ WantedBy=default.target
 ## 已知限制
 
 - crush 的 `/permissions/skip` 端点不存在（服务端 404），ccrush 读取权限模式时会报错；不影响审批功能，前端按默认值处理。
-- 前端已从 ccweb 源码（`src/claudecode-webui/frontend`）重新构建，ccrush 的适配（去掉 Claude-CLI-only 入口、设置抽屉加「大模型」页、provider 协议项）直接改在源码里。移动端适配层仍单独一份 `web/assets/mobile.css` + `index.html` 的 `?v=` 引入行，替换 `web/` 时要一起带上。
+- 前端源码的唯一权威位置是本仓库的 `frontend/`；`src/claudecode-webui/frontend` 是历史来源，已归档不再引用。改前端后执行 `cd frontend && ./build.sh`（需先 `npm install`），它会把产物同步到 `web/`。移动端适配层仍单独一份 `web/assets/mobile.css` + `index.html` 的 `?v=` 引入行，替换 `web/` 时要一起带上。
 - 设置页写 provider 走全局配置（`ScopeGlobal`），但 `~/.config/crush/crushrc` 会在每次 `crush server` 启动时重新 `provider add` / `model add`，覆盖同名 provider 的手改结果。见「大模型设置」。
 - 只实现 ccweb 契约的一个子集，未实现的端点统一返回 501（`/api/attachments`、`/api/fs/download` 等）。
 - token 存内存：重启进程 = 所有客户端需重新登录。

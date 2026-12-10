@@ -98,8 +98,8 @@ const KEY_LABEL: Record<string, { zh: string; en: string; descZh: string; descEn
   "options.data_directory": {
     zh: "数据目录",
     en: "Data directory",
-    descZh: "会话与配置的存放位置。相对路径按工作目录解析。改了旧会话就看不到，慎动。",
-    descEn: "Where sessions and config live. Relative paths resolve against the working directory. Changing it hides old sessions.",
+    descZh: "会话与配置的存放位置。**只对「全局」生效**：写在当前工作区会被 crush 静默忽略；改完还要到「服务」里重载引擎才用得上。相对路径按工作目录解析，改了旧会话就看不到，慎动。",
+    descEn: "Where sessions and config live. **Global scope only**: a workspace-level value is silently ignored by crush, and the engine must be reloaded from Services before it takes effect. Relative paths resolve against the working directory; changing it hides old sessions.",
   },
   "options.initialize_as": {
     zh: "初始化文件名",
@@ -317,6 +317,9 @@ export function AdvancedConfig() {
             const label = KEY_LABEL[item.key];
             const text = drafts[item.key] ?? valueToText(item.value);
             const dirty = drafts[item.key] !== undefined && drafts[item.key] !== valueToText(item.value);
+            // 有几类键 crush 只认全局层，工作区级写入会被静默忽略（写盘成功、
+            // 启动时不采纳）。与其让用户存完发现没变，不如直接把按钮禁掉。
+            const globalOnly = item.key === "options.data_directory" && scope === 1;
             return (
               <SettingRow
                 key={item.key}
@@ -324,6 +327,14 @@ export function AdvancedConfig() {
                 desc={
                   <>
                     {label ? t(label.descZh, label.descEn) : ""}
+                    {globalOnly && (
+                      <span className="mt-1 block text-warn">
+                        {t(
+                          "这一项只对「全局」生效，请切到上面的「全局」再改。",
+                          "This key only takes effect in Global scope — switch to Global above.",
+                        )}
+                      </span>
+                    )}
                     <span className="mt-1 block font-mono text-[10px] text-faint">{item.key}</span>
                   </>
                 }
@@ -367,7 +378,7 @@ export function AdvancedConfig() {
                   <Button
                     variant={dirty ? "primary" : "secondary"}
                     size="sm"
-                    disabled={!dirty || busyKey === item.key}
+                    disabled={!dirty || busyKey === item.key || globalOnly}
                     onClick={() => void save(item, text)}
                   >
                     {savedKey === item.key ? t("已保存", "Saved") : t("保存", "Save")}
@@ -376,7 +387,7 @@ export function AdvancedConfig() {
                     variant="ghost"
                     size="sm"
                     icon={<IconTrash size={13} />}
-                    disabled={busyKey === item.key || item.value === null || item.value === undefined}
+                    disabled={busyKey === item.key || item.value === null || item.value === undefined || globalOnly}
                     onClick={() => void clear(item)}
                   >
                     {t("清除", "Clear")}
