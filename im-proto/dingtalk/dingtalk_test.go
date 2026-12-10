@@ -1,6 +1,7 @@
 package dingtalk
 
 import (
+	"context"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -78,5 +79,61 @@ func TestChinesePreserved(t *testing.T) {
 		if got != text {
 			t.Fatalf("文本被破坏 got=%q want=%q", got, text)
 		}
+	}
+}
+
+// ---- Stream Mode ----
+//
+// Listen 需要真实 SDK 长连，无法在单测里直接跑；这里测它依赖的纯逻辑：
+// session_webhook 的按会话缓存（回复全靠它），以及 Reply 对空 webhook 的拒绝。
+
+func TestSessionWebhookStore(t *testing.T) {
+	s := NewSessionWebhookStore()
+	if got := s.Get("chat1"); got != "" {
+		t.Fatalf("初始应为空，得到 %q", got)
+	}
+	if !s.Put("chat1", "https://oapi.dingtalk.com/xxx?token=1") {
+		t.Fatal("Put 应成功")
+	}
+	if got := s.Get("chat1"); got != "https://oapi.dingtalk.com/xxx?token=1" {
+		t.Fatalf("取回错误: %q", got)
+	}
+	// 新消息刷新同一会话的 webhook（旧的可能已过期）。
+	s.Put("chat1", "https://oapi.dingtalk.com/xxx?token=2")
+	if got := s.Get("chat1"); got != "https://oapi.dingtalk.com/xxx?token=2" {
+		t.Fatalf("应刷新为新 webhook: %q", got)
+	}
+	// 不同会话互不干扰。
+	s.Put("chat2", "webhook2")
+	if s.Get("chat1") == s.Get("chat2") {
+		t.Fatal("不同会话的 webhook 不该相同")
+	}
+}
+
+func TestSessionWebhookStoreIgnoresEmpty(t *testing.T) {
+	s := NewSessionWebhookStore()
+	s.Put("chat1", "webhook1")
+	if s.Put("chat1", "") || s.Put("chat1", "   ") {
+		t.Fatal("空 webhook 不该被接受")
+	}
+	if s.Put("", "webhook2") {
+		t.Fatal("空 chatID 不该被接受")
+	}
+	if got := s.Get("chat1"); got != "webhook1" {
+		t.Fatalf("有效值被空值覆盖: %q", got)
+	}
+}
+
+func TestReplyRejectsEmptyWebhook(t *testing.T) {
+	if err := Reply(context.Background(), "", "你好"); err == nil {
+		t.Fatal("空 session_webhook 应报错，而不是发出去再失败")
+	}
+}
+
+func TestConfigClientCredentials(t *testing.T) {
+	// Stream Mode 凭据字段（picoclaw 的 clientID/clientSecret）应独立保留。
+	c := Config{ClientID: "dingabc", ClientSecret: "sec"}
+	if c.ClientID != "dingabc" || c.ClientSecret != "sec" {
+		t.Fatalf("凭据字段错误: %+v", c)
 	}
 }

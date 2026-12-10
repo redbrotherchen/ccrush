@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -286,18 +287,38 @@ func TestPollStopsOnTokenExpired(t *testing.T) {
 
 func TestGetUpdatesParses(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 回归：这五个头缺一个服务端就静默 404（实测踩坑），必须齐全。
+		if r.URL.Path != "/ilink/bot/getupdates" {
+			t.Errorf("路径错误: %s", r.URL.Path)
+		}
 		if r.Header.Get("Authorization") != "Bearer tok1" {
 			t.Errorf("鉴权错误: %s", r.Header.Get("Authorization"))
 		}
+		if r.Header.Get("iLink-App-Id") != iLinkAppID ||
+			r.Header.Get("iLink-App-ClientVersion") != strconv.Itoa(iLinkClientVersion) ||
+			r.Header.Get("AuthorizationType") != "ilink_bot_token" ||
+			r.Header.Get("X-WECHAT-UIN") == "" {
+			t.Errorf("ilink 专属头不全: %v", r.Header)
+		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body["buf"] != "cursor0" {
-			t.Errorf("buf 未传递: %v", body)
+		if body["get_updates_buf"] != "cursor0" {
+			t.Errorf("get_updates_buf 未传递: %v", body)
+		}
+		bi, _ := body["base_info"].(map[string]any)
+		if bi["channel_version"] != channelVersion {
+			t.Errorf("base_info.channel_version 错误: %v", body)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ret": 0, "errcode": 0, "buf": "cursor1",
+			"ret": 0, "errcode": 0, "get_updates_buf": "cursor1",
 			"msgs": []map[string]any{
-				{"msg_id": "m1", "from": "wxid_a", "content": "你好微信", "type": "text"},
+				{
+					"message_id": 123, "from_user_id": "wxid_a",
+					"context_token": "ct1",
+					"item_list": []map[string]any{
+						{"type": messageItemTypeText, "text_item": map[string]string{"text": "你好微信"}},
+					},
+				},
 			},
 		})
 	}))
@@ -308,11 +329,14 @@ func TestGetUpdatesParses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getUpdates: %v", err)
 	}
-	if resp.Buf != "cursor1" {
-		t.Fatalf("游标错误: %q", resp.Buf)
+	if resp.GetUpdatesBuf != "cursor1" {
+		t.Fatalf("游标错误: %q", resp.GetUpdatesBuf)
 	}
-	if len(resp.Msgs) != 1 || resp.Msgs[0].Content != "你好微信" {
+	if len(resp.Msgs) != 1 || resp.Msgs[0].Content != "你好微信" || resp.Msgs[0].From != "wxid_a" {
 		t.Fatalf("消息解析错误: %+v", resp.Msgs)
+	}
+	if resp.Msgs[0].ContextToken != "ct1" {
+		t.Fatalf("context_token 未解析: %+v", resp.Msgs[0])
 	}
 }
 
@@ -331,8 +355,11 @@ func TestGetUpdatesHTTPError(t *testing.T) {
 func TestSendTextOK(t *testing.T) {
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ilink/bot/sendmessage" {
+			t.Errorf("路径错误: %s", r.URL.Path)
+		}
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ret": 0, "msg_id": "sent1"})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ret": 0, "errcode": 0})
 	}))
 	defer srv.Close()
 
@@ -341,20 +368,35 @@ func TestSendTextOK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendText: %v", err)
 	}
-	if res.MsgID != "sent1" {
-		t.Fatalf("msg_id 错误: %+v", res)
+	if res.Ret != 0 {
+		t.Fatalf("返回错误: %+v", res)
 	}
-	if gotBody["content"] != "你好微信" || gotBody["to"] != "wxid_a" {
-		t.Fatalf("请求体错误: %v", gotBody)
+	msg, _ := gotBody["msg"].(map[string]any)
+	if msg["to_user_id"] != "wxid_a" || msg["context_token"] != "ct1" {
+		t.Fatalf("请求体 msg 错误: %v", gotBody)
+	}
+	items, _ := msg["item_list"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("item_list 应有一项: %v", gotBody)
+	}
+	item, _ := items[0].(map[string]any)
+	ti, _ := item["text_item"].(map[string]any)
+	if item["type"] != float64(messageItemTypeText) || ti["text"] != "你好微信" {
+		t.Fatalf("文本项错误: %v", gotBody)
 	}
 }
 
 func TestPollDelivery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ret": 0, "buf": "c1",
+			"ret": 0, "get_updates_buf": "c1",
 			"msgs": []map[string]any{
-				{"msg_id": "m1", "from": "wxid_a", "content": "第一条"},
+				{
+					"message_id": 1, "from_user_id": "wxid_a",
+					"item_list": []map[string]any{
+						{"type": messageItemTypeText, "text_item": map[string]string{"text": "第一条"}},
+					},
+				},
 			},
 		})
 	}))
@@ -386,7 +428,6 @@ func TestPollRequiresToken(t *testing.T) {
 		t.Fatal("空 token 应报错")
 	}
 }
-
 
 // ---- context_token vs 认证 token ----
 
@@ -427,7 +468,8 @@ func TestSendTextCarriesContextToken(t *testing.T) {
 	if _, err := cfg.SendText(context.Background(), nil, "wxid", "你好", "ct-abc"); err != nil {
 		t.Fatalf("SendText: %v", err)
 	}
-	if gotBody["context_token"] != "ct-abc" {
+	msg, _ := gotBody["msg"].(map[string]any)
+	if msg["context_token"] != "ct-abc" {
 		t.Fatalf("context_token 未带上: %v", gotBody)
 	}
 }
@@ -487,9 +529,14 @@ func TestContextStorePeers(t *testing.T) {
 func TestPollAutoRefreshesContextToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ret": 0, "buf": "c1",
+			"ret": 0, "get_updates_buf": "c1",
 			"msgs": []map[string]any{
-				{"msg_id": "m1", "from": "wxid_a", "content": "你好", "context_token": "ct-from-inbound"},
+				{
+					"message_id": 1, "from_user_id": "wxid_a", "context_token": "ct-from-inbound",
+					"item_list": []map[string]any{
+						{"type": messageItemTypeText, "text_item": map[string]string{"text": "你好"}},
+					},
+				},
 			},
 		})
 	}))
@@ -534,7 +581,8 @@ func TestSendWrapper(t *testing.T) {
 	if _, err := cfg.Send(context.Background(), nil, "wxid_a", "你好"); err != nil {
 		t.Fatalf("有 context_token 后应能发送: %v", err)
 	}
-	if gotBody["context_token"] != "ct1" {
+	msg, _ := gotBody["msg"].(map[string]any)
+	if msg["context_token"] != "ct1" {
 		t.Fatalf("context_token 未带上: %v", gotBody)
 	}
 }
@@ -549,5 +597,33 @@ func TestTokenExpiredDistinctFromMissingContextToken(t *testing.T) {
 	}
 	if !strings.Contains(ErrContextTokenExpired.Error(), "24") {
 		t.Fatal("认证 token 过期应说明 24 小时")
+	}
+}
+
+// TestContextStorePersistsToDisk 验证 context_token 落盘并能读回。
+//
+// 【真机 bug 回归】只放内存的话，重启/改配置触发 reload 就丢，
+// 表现为「刚收到消息却回不出去，报缺少 context_token」。
+func TestContextStorePersistsToDisk(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/tokens.json"
+
+	s := NewContextStoreAt(path)
+	s.Refresh("peer-a", "ct-1", time.Now())
+
+	// 新实例（模拟重启）应从磁盘读回。
+	s2 := NewContextStoreAt(path)
+	if got := s2.Get("peer-a"); got != "ct-1" {
+		t.Fatalf("重启后 context_token 丢了: %q", got)
+	}
+}
+
+func TestContextStoreMissingFileIsFine(t *testing.T) {
+	s := NewContextStoreAt(t.TempDir() + "/not-exist.json")
+	if s == nil {
+		t.Fatal("文件不存在时不该返回 nil")
+	}
+	if len(s.Peers()) != 0 {
+		t.Fatal("不该凭空有令牌")
 	}
 }

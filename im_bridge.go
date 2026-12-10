@@ -8,10 +8,10 @@
 // 本该给真实工具的调用预算。
 //
 // 【一轮对话怎么走】
-//   1. 入站消息 → 找到（或创建）该对端的会话；
-//   2. SendMessage(session_id, prompt) → crush 开始跑；
-//   3. 轮询 GetSessionMessages，等会话空闲且出现新的 assistant 文本；
-//   4. 把该文本 Send 回 IM。
+//  1. 入站消息 → 找到（或创建）该对端的会话；
+//  2. SendMessage(session_id, prompt) → crush 开始跑；
+//  3. 轮询 GetSessionMessages，等会话空闲且出现新的 assistant 文本；
+//  4. 把该文本 Send 回 IM。
 //
 // 【为什么轮询而不是订阅 SSE】
 // SSE 事件流是按 workspace 订阅的（`events.Subscribe`），一条流的消费者是
@@ -84,6 +84,45 @@ type imBridge struct {
 	running bool
 	// lastErr 是最近的发送/接收错误，给状态接口看。
 	lastErr map[string]string
+	// seen 记录已处理过的入站消息（key = channel:msgID），用于去重。
+	//
+	// 【为什么必须有这一层】QQ/钉钉的网关长连在断线重连后会重放消息，
+	// 微信长轮询的游标若回退也会重复。没有去重就会「一条消息触发两轮 agent、
+	// 用户收到两条一样的回复」——真机已复现（QQ 双投递）。
+	// 只保留最近 imDedupWindow 条，避免无限增长。
+	seen map[string]struct{}
+	// seenOrder 保证 seen 按插入顺序淘汰最旧的。
+	seenOrder []string
+}
+
+// imDedupWindow 是去重表保留的消息条数。
+//
+// 取 2048：按一分钟十几条的节奏，够覆盖几小时；再大只是白占内存，
+// 真正需要防的是「重连瞬间重放」，那通常只涉及最近几十条。
+const imDedupWindow = 2048
+
+// alreadySeen 记录并判断一条入站消息是否处理过。调用方持锁。
+func (b *imBridge) alreadySeenLocked(id string) bool {
+	if id == "" {
+		// 没有 msgID 就没法去重，只能放行（比丢掉好）。
+		return false
+	}
+	if _, ok := b.seen[id]; ok {
+		return true
+	}
+	if b.seen == nil {
+		b.seen = map[string]struct{}{}
+	}
+	b.seen[id] = struct{}{}
+	b.seenOrder = append(b.seenOrder, id)
+	if len(b.seenOrder) > imDedupWindow {
+		drop := len(b.seenOrder) - imDedupWindow
+		for _, old := range b.seenOrder[:drop] {
+			delete(b.seen, old)
+		}
+		b.seenOrder = b.seenOrder[drop:]
+	}
+	return false
 }
 
 // newIMBridge 创建桥接。渠道在 Start 时按当时的凭据构造。
@@ -119,7 +158,7 @@ func (b *imBridge) reloadLocked() {
 			// 完全没配，不算「坏」，只是没启用。
 			continue
 		}
-		ch, err := buildIMChannel(name, cfg, b.client)
+		ch, err := buildIMChannel(name, cfg, b.client, b.store.dataDir)
 		if err != nil {
 			b.broken[name] = err.Error()
 			log.Printf("IM 渠道 %s 未启用：%v", name, err)
@@ -219,6 +258,25 @@ func (b *imBridge) accept(in imInbound) {
 	}
 	key := imSessionKey(in.Channel, in.Peer)
 
+	// 【去重必须在占位之前】重连重放的消息若先占位再被判重，
+	// 会把真正的新消息误挡在「上一轮还在跑」外面。
+	//
+	// 注意：MsgID 为空时**不能**参与去重——拼出来是 "webhook:" 这种常量，
+	// 第二条无 ID 消息会被当成重复丢掉（测试直接踩中）。
+	// 没有 ID 就只能放行，靠「同一 peer 单轮」这条兜底。
+	//
+	// 【微信不参与去重】微信是长轮询 + get_updates_buf 游标，服务端本身不重放；
+	// 而它的 message_id 实测并不可靠（可能为 0 或重复），拿去去重会误杀正常消息
+	// ——真机踩过：微信入站日志有「入站」，却再也不出现「收到消息」。
+	// QQ/钉钉是网关长连，断线重连会重放，才真正需要去重。
+	dedupable := in.Channel != "weixin"
+	b.mu.Lock()
+	if dedupable && in.MsgID != "" && b.alreadySeenLocked(in.Channel+":"+in.MsgID) {
+		b.mu.Unlock()
+		log.Printf("IM %s：重复消息（msgID 已处理过），跳过（peer 已脱敏）", in.Channel)
+		return
+	}
+
 	// 【必须在这里原子占位，不能等到 startTurn 的 goroutine 里再登记】
 	// 早先的写法是「在这里查 pending，然后 startTurn 的 goroutine 里才写入」。
 	// 这两步之间有窗口：用户连发两条，两条都能通过 `if busy` 检查，于是并发
@@ -227,7 +285,6 @@ func (b *imBridge) accept(in imInbound) {
 	//
 	// 占位时还不知道 sessionID，先放一个只带 channel/peer 的壳；
 	// startTurn 拿到会话后补全，失败则删除。
-	b.mu.Lock()
 	if _, busy := b.pending[key]; busy {
 		// 上一轮还没回完。直接丢掉新消息比排队更安全：排队会让用户连发三条
 		// 后收到三段延迟很久的回复，而且顺序还可能乱。
@@ -264,10 +321,19 @@ func (b *imBridge) startTurn(in imInbound, key string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 
+		// 【关键】crush 重启后 workspace registry 是空的，re-claim 只在有人访问
+		// web 工作区页/启动服务时才触发。IM 消息可能先于这两者到达——
+		// 早先这里直接返回「取工作区失败」，消息就被丢了（真机复现）。
+		// 现在失败时主动 reclaim 一次授权目录，再取 workspace。
 		wsID, _, err := b.app.workspace(ctx)
 		if err != nil {
-			abandon("取工作区失败：" + err.Error())
-			return
+			if n := b.app.reclaimWorkspaces(ctx); n > 0 {
+				wsID, _, err = b.app.workspace(ctx)
+			}
+			if err != nil {
+				abandon("取工作区失败：" + err.Error())
+				return
+			}
 		}
 
 		sid, err := b.sessionFor(ctx, wsID, in)
@@ -368,31 +434,52 @@ func (b *imBridge) startPollers(ctx context.Context) {
 	b.mu.Unlock()
 
 	for name, ch := range chans {
-		wc, ok := ch.(*weixinChannel)
-		if !ok {
+		// 微信是 HTTP 长轮询，QQ 是 wss 长连。两者都需要一个"断了就重连"的
+		// goroutine，只是每次循环调用的方法不同。这里按类型分派到同一个
+		// 重连壳子里，避免把退避逻辑抄两遍（抄两遍迟早会有一种渠道忘记退避）。
+		// 各渠道的 Loop 都需要 onIn 回调（收到消息交回桥接层），
+		// 统一在这里绑定 b.accept，让 poll 变成无参的 func(ctx) error。
+		var poll func(ctx context.Context) error
+		switch c := ch.(type) {
+		case *weixinChannel:
+			poll = func(ctx context.Context) error { return c.PollLoop(ctx, b.accept) }
+		case *qqbotChannel:
+			poll = func(ctx context.Context) error { return c.ListenLoop(ctx, b.accept) }
+		case *dingtalkChannel:
+			poll = func(ctx context.Context) error { return c.ListenLoop(ctx, b.accept) }
+		default:
 			continue
 		}
-		go func(name string, wc *weixinChannel) {
-			log.Printf("IM %s 开始长轮询", name)
+
+		go func(name string, poll func(context.Context) error) {
+			log.Printf("IM %s 开始长连接收", name)
 			for {
 				if ctx.Err() != nil {
 					return
 				}
-				// Poll 内部自带 35 秒长轮询；返回 nil 说明这一轮正常结束。
-				if err := wc.PollLoop(ctx, b.accept); err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					b.recordErr(name, "轮询失败："+err.Error())
-					// 失败后退避，避免刷屏打上游。
+				err := poll(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					b.recordErr(name, "连接失败："+err.Error())
+					// 失败后退避，避免刷屏打上游 / 服务端拒绝后疯狂重连。
 					select {
 					case <-ctx.Done():
 						return
 					case <-time.After(10 * time.Second):
 					}
+				} else {
+					// 正常返回（理论上不会发生，两个 Loop 只在断线/取消时退出）；
+					// 短暂等一下再重连，避免空转打满 CPU。
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(time.Second):
+					}
 				}
 			}
-		}(name, wc)
+		}(name, poll)
 	}
 }
 

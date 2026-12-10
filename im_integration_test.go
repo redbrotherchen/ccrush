@@ -581,3 +581,92 @@ func waitFor(timeout time.Duration, cond func() bool) bool {
 	}
 	return cond()
 }
+
+// TestIMBridgeDeduplicatesByMsgID 验证同一 msgID 只驱动一轮。
+//
+// 【真机 bug 回归】QQ 网关重连后会重放消息，没有去重就会一条消息触发两轮、
+// 用户收到两条一样的回复（用户报「QQ 消息两次都收到了，是双投递」）。
+func TestIMBridgeDeduplicatesByMsgID(t *testing.T) {
+	fc := newFakeCrush()
+	srv := httptest.NewServer(fc)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	a := newTestApp(srv.URL, dir)
+	b := newIMBridge(a, newIMSessionStore(dir))
+	b.mu.Lock()
+	b.channels["webhook"] = &recordingChannel{name: "webhook", replies: make(chan string, 8)}
+	b.mu.Unlock()
+
+	msg := imInbound{Channel: "webhook", Peer: "peer-A", Text: "同一条", MsgID: "dup-1"}
+	b.accept(msg)
+	if !waitFor(3*time.Second, func() bool { return len(fc.prompts()) == 1 }) {
+		t.Fatal("第一条没送到 agent")
+	}
+
+	// 重放同一条（网关重连场景）。
+	b.accept(msg)
+	time.Sleep(300 * time.Millisecond)
+	if got := len(fc.prompts()); got != 1 {
+		t.Fatalf("重复 msgID 又驱动了一轮：prompts=%d", got)
+	}
+}
+
+// TestIMBridgeEmptyMsgIDNotDeduped 验证没有 msgID 时不做去重（不能误杀）。
+func TestIMBridgeEmptyMsgIDNotDeduped(t *testing.T) {
+	fc := newFakeCrush()
+	srv := httptest.NewServer(fc)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	a := newTestApp(srv.URL, dir)
+	b := newIMBridge(a, newIMSessionStore(dir))
+	b.mu.Lock()
+	b.channels["webhook"] = &recordingChannel{name: "webhook", replies: make(chan string, 8)}
+	b.mu.Unlock()
+
+	// 不同 peer，都无 msgID：两条都该被处理。
+	b.accept(imInbound{Channel: "webhook", Peer: "peer-X", Text: "一"})
+	b.accept(imInbound{Channel: "webhook", Peer: "peer-Y", Text: "二"})
+	if !waitFor(3*time.Second, func() bool { return len(fc.prompts()) == 2 }) {
+		t.Fatalf("无 msgID 的消息被误判重复：prompts=%d", len(fc.prompts()))
+	}
+}
+
+// TestIMBridgeWeixinNotDeduped 验证微信不参与去重。
+//
+// 【真机回归】微信 message_id 实测不可靠（可能为 0 或重复）。若拿它去重，
+// 会把正常消息误判成重复挡掉——现象是「微信入站日志有『入站』，
+// 但再也不出现『收到消息』」，用户以为彻底收不到了。
+// 微信是长轮询 + 游标，服务端本身不重放，不需要去重。
+func TestIMBridgeWeixinNotDeduped(t *testing.T) {
+	fc := newFakeCrush()
+	srv := httptest.NewServer(fc)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	a := newTestApp(srv.URL, dir)
+	b := newIMBridge(a, newIMSessionStore(dir))
+	b.mu.Lock()
+	b.channels["weixin"] = &recordingChannel{name: "weixin", replies: make(chan string, 8), noOutbound: true}
+	b.mu.Unlock()
+
+	// 同一 msgID 连发两次，微信两条都该被处理（不去重）。
+	msg := imInbound{Channel: "weixin", Peer: "wx-peer", Text: "一", MsgID: "0"}
+	b.accept(msg)
+	if !waitFor(3*time.Second, func() bool { return len(fc.prompts()) == 1 }) {
+		t.Fatal("第一条没送到")
+	}
+	// 让第一轮结束，避免「上一轮还在跑」干扰。
+	ids := fc.sessIDs()
+	if len(ids) > 0 {
+		fc.finish(ids[0], "答")
+	}
+	b.checkPending(context.Background())
+	time.Sleep(200 * time.Millisecond)
+
+	b.accept(imInbound{Channel: "weixin", Peer: "wx-peer", Text: "二", MsgID: "0"})
+	if !waitFor(3*time.Second, func() bool { return len(fc.prompts()) == 2 }) {
+		t.Fatalf("微信同 msgID 的第二条被误判重复：prompts=%d", len(fc.prompts()))
+	}
+}

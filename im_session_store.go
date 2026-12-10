@@ -52,13 +52,16 @@ type imSessionStore struct {
 	mu   sync.Mutex
 	path string
 	data imSessionFile
+	// dataDir 是同目录下其它 IM 状态文件（如 weixin context_token）的落盘位置。
+	dataDir string
 }
 
 // newIMSessionStore 加载（或初始化）映射文件。
 func newIMSessionStore(dataDir string) *imSessionStore {
 	s := &imSessionStore{
-		path: filepath.Join(dataDir, ".im-sessions.json"),
-		data: imSessionFile{},
+		path:    filepath.Join(dataDir, ".im-sessions.json"),
+		data:    imSessionFile{},
+		dataDir: dataDir,
 	}
 	s.load()
 	return s

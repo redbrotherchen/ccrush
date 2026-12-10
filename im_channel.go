@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"improto/dingtalk"
@@ -80,7 +81,7 @@ func (c imChannelConfig) missing(need []string) []string {
 //
 // 配置不全时返回 error，调用方据此把该渠道标为「未配置」而不是崩掉——
 // 用户可能只配了飞书，没配钉钉，这是正常状态。
-func buildIMChannel(name string, cfg imChannelConfig, hc *http.Client) (imChannel, error) {
+func buildIMChannel(name string, cfg imChannelConfig, hc *http.Client, dataDir string) (imChannel, error) {
 	switch strings.ToLower(name) {
 	case "feishu":
 		need := []string{"appId", "appSecret", "verificationToken"}
@@ -95,15 +96,26 @@ func buildIMChannel(name string, cfg imChannelConfig, hc *http.Client) (imChanne
 		}, hc: hc}, nil
 
 	case "dingtalk":
-		need := []string{"appKey", "appSecret"}
-		if m := cfg.missing(need); len(m) > 0 {
-			return nil, fmt.Errorf("dingtalk 缺少配置：%s", strings.Join(m, ", "))
+		// Stream Mode 凭据沿用 picoclaw 的字段名 clientId/clientSecret；
+		// 同时兼容早期只填了 appKey/appSecret 的配置（它们本来就是同一对值）。
+		clientID := cfg.get("clientId")
+		if clientID == "" {
+			clientID = cfg.get("appKey")
+		}
+		clientSecret := cfg.get("clientSecret")
+		if clientSecret == "" {
+			clientSecret = cfg.get("appSecret")
+		}
+		if clientID == "" || clientSecret == "" {
+			return nil, fmt.Errorf("dingtalk 缺少配置：clientId / clientSecret（或 appKey / appSecret）")
 		}
 		return &dingtalkChannel{cfg: dingtalk.Config{
-			AppKey:    cfg.get("appKey"),
-			AppSecret: cfg.get("appSecret"),
-			RobotCode: cfg.get("robotCode"),
-		}, hc: hc}, nil
+			ClientID:     clientID,
+			ClientSecret: clientSecret,
+			AppKey:       cfg.get("appKey"),
+			AppSecret:    cfg.get("appSecret"),
+			RobotCode:    cfg.get("robotCode"),
+		}, webhooks: dingtalk.NewSessionWebhookStore(), hc: hc}, nil
 
 	case "wecom":
 		need := []string{"corpId", "token", "encodingAesKey"}
@@ -130,11 +142,17 @@ func buildIMChannel(name string, cfg imChannelConfig, hc *http.Client) (imChanne
 		if cfg.get("token") == "" {
 			return nil, fmt.Errorf("weixin 缺少配置：token")
 		}
+		// context_token 必须落盘：只放内存的话，重启或改配置触发 reload 就丢，
+		// 表现为「刚收到消息却回不出去，报缺少 context_token」。
+		tokenPath := ""
+		if dataDir != "" {
+			tokenPath = dataDir + "/.weixin-context-tokens.json"
+		}
 		ch := &weixinChannel{
 			cfg: weixin.Config{
-				Token:   cfg.get("token"),
-				BaseURL: cfg.get("baseUrl"),
-				Contexts: weixin.NewContextStore(),
+				Token:    cfg.get("token"),
+				BaseURL:  cfg.get("baseUrl"),
+				Contexts: weixin.NewContextStoreAt(tokenPath),
 			},
 			hc: hc,
 		}
@@ -186,12 +204,15 @@ func (c *feishuChannel) Outbound() imOutbound { return nil }
 // ---- dingtalk ----
 
 type dingtalkChannel struct {
-	cfg dingtalk.Config
-	hc  *http.Client
+	cfg      dingtalk.Config
+	webhooks *dingtalk.SessionWebhookStore
+	hc       *http.Client
 }
 
 func (c *dingtalkChannel) Name() string { return "dingtalk" }
 
+// Handler 保留早期 HTTP 回调接法（只能收）。Stream Mode 的消息走 ListenLoop，
+// 不走 HTTP 回调——钉钉平台推过来的请求也不带我们的 Bearer token。
 func (c *dingtalkChannel) Handler(onIn func(imInbound)) http.HandlerFunc {
 	return dingtalk.Handler(c.cfg, func(m *dingtalk.Inbound) error {
 		peer := m.SenderStaffID
@@ -208,9 +229,39 @@ func (c *dingtalkChannel) Handler(onIn func(imInbound)) http.HandlerFunc {
 	})
 }
 
-// Outbound 返回 nil：dingtalk.SendText 走的是**群机器人** webhook 的
-// access_token，和事件的 appKey/appSecret 不是一套凭据，不能直接拿来回复。
-func (c *dingtalkChannel) Outbound() imOutbound { return nil }
+// ListenLoop 用 Stream Mode 连钉钉，把入站消息交给 onIn。
+//
+// 关键：每条入站消息带来的 SessionWebhook 必须按 chatID 缓存——回复时
+// imOutbound.Send 只拿到 peer，拿不到 webhook，只能从缓存里查（picoclaw 同款）。
+func (c *dingtalkChannel) ListenLoop(ctx context.Context, onIn func(imInbound)) error {
+	return c.cfg.Listen(ctx, func(m *dingtalk.StreamInbound) error {
+		// 用 chatID 作 peer（回复 webhook 按会话缓存，不是按人）。
+		// 单聊时 chatID 会回退到 sender，见协议层 Listen。
+		peer := m.ChatID
+		if peer == "" {
+			peer = m.SenderID
+		}
+		c.webhooks.Put(peer, m.SessionWebhook)
+		onIn(imInbound{
+			Channel: "dingtalk",
+			Peer:    peer,
+			Text:    m.Text,
+			MsgID:   m.MsgID,
+		})
+		return nil
+	})
+}
+
+// Outbound 走 Stream Mode 的 session_webhook 回复（能收能回）。
+func (c *dingtalkChannel) Outbound() imOutbound {
+	return &dingtalkOutbound{webhooks: c.webhooks}
+}
+
+type dingtalkOutbound struct{ webhooks *dingtalk.SessionWebhookStore }
+
+func (o *dingtalkOutbound) Send(ctx context.Context, peer, text string) error {
+	return dingtalk.Reply(ctx, o.webhooks.Get(peer), text)
+}
 
 // ---- wecom ----
 
@@ -243,6 +294,9 @@ type qqbotChannel struct {
 	cfg qqbot.Config
 	hc  *http.Client
 
+	// token 被多条路径读：回复发送走这里（ensureToken），监听重连则由
+	// cfg.Listen 自己换 token。加锁是为了将来若改成多线程发送也不会踩数据竞争。
+	tokenMu  sync.Mutex
 	token    string
 	tokenExp time.Time
 }
@@ -263,6 +317,8 @@ type qqbotOutbound struct{ ch *qqbotChannel }
 
 // ensureToken 取（或刷新）access_token。
 func (c *qqbotChannel) ensureToken(ctx context.Context) (string, error) {
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
 	if c.token != "" && time.Now().Before(c.tokenExp) {
 		return c.token, nil
 	}
@@ -342,6 +398,35 @@ func (c *weixinChannel) PollLoop(ctx context.Context, onIn func(imInbound)) erro
 			Channel: "weixin",
 			Peer:    m.From,
 			Text:    m.Content,
+			MsgID:   m.MsgID,
+		})
+		return nil
+	})
+}
+
+// ListenLoop 连 QQ 网关，把 C2C 私信转成通用入站消息，直到 ctx 取消或断线。
+//
+// 与 weixin 的差异：微信是 HTTP 长轮询（一问一答式拉取），QQ 是 wss 长连推送。
+// 两者最终都归一到 onIn(imInbound)，所以 im_bridge 不用区分渠道——这正是
+// imChannel 接口的价值。
+//
+// 返回 error 表示这条连接断了（服务端关闭 / 心跳超时 / token 失效）。
+// 调用方（im_bridge.startPollers）负责退避重连，每次重连都会重新换 token，
+// 所以长跑中 token 过期不会让机器人永久掉线。
+func (c *qqbotChannel) ListenLoop(ctx context.Context, onIn func(imInbound)) error {
+	return c.cfg.Listen(ctx, c.hc, func(m *qqbot.Inbound) error {
+		text := qqbot.CleanContent(m.Content)
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+		peer := m.Sender()
+		if peer == "" {
+			return nil
+		}
+		onIn(imInbound{
+			Channel: "qqbot",
+			Peer:    peer,
+			Text:    text,
 			MsgID:   m.MsgID,
 		})
 		return nil

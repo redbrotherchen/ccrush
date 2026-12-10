@@ -8,6 +8,10 @@
 //  4. 事件 op0 C2C_MESSAGE_CREATE 是私信
 //  5. 回复走 POST /v2/users/{openid}/messages（被动回复需带 msg_id）
 //
+// Listen 负责第 3、4 步的长连：握手、心跳、读帧，直到断线或 ctx 取消。
+// 它一次调用只维持一条连接；断线后由调用方重连（每次重连会重新换 token，
+// 因此长跑不会因 token 过期掉线）。
+//
 // 注意：goim 的 qqbot 另有一个 bridge/platform/qq 是 OneBot v11（NapCat 风格），
 // 那是第三方协议、需要用户自己跑 NapCat，不是官方机器人。
 package qqbot
@@ -21,6 +25,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -50,6 +56,11 @@ type Config struct {
 	Sandbox bool
 	// Intents 留空则用 IntentsPublicMessages。
 	Intents int
+
+	// 下面两个字段仅供测试注入本地服务器地址；生产环境留空即用官方地址。
+	// 不加它们就得靠改全局常量来测，那会让并行测试互相干扰。
+	TokenURLOverride   string
+	GatewayURLOverride string
 }
 
 func (c Config) apiBase() string {
@@ -61,8 +72,43 @@ func (c Config) apiBase() string {
 
 // Token 换取 access_token。有效期约 7200 秒，调用方应提前刷新。
 type Token struct {
-	AccessToken string `json:"access_token"`
-	ExpiresIn   int    `json:"expires_in"`
+	AccessToken string  `json:"access_token"`
+	ExpiresIn   flexInt `json:"expires_in"`
+}
+
+// flexInt 兼容 QQ token 接口把 expires_in 返回成字符串（"96"）或数字（96）两种情况。
+// 实测同一个凭据不同时间返回类型不同，用 int 直接解码会整条失败。
+type flexInt int
+
+func (f *flexInt) UnmarshalJSON(b []byte) error {
+	// 字符串形式：去掉引号再转数字。
+	if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		var n int
+		if err := json.Unmarshal([]byte(s), &n); err != nil {
+			return err
+		}
+		*f = flexInt(n)
+		return nil
+	}
+	// 数字形式；null 当 0。
+	if string(b) == "null" {
+		*f = 0
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*f = flexInt(n)
+	return nil
 }
 
 // FetchToken 用 AppID + AppSecret 换 access_token。
@@ -77,7 +123,11 @@ func (c Config) FetchToken(ctx context.Context, client *http.Client) (*Token, er
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, TokenURL, bytes.NewReader(body))
+	tokenURL := c.TokenURLOverride
+	if tokenURL == "" {
+		tokenURL = TokenURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +157,11 @@ func (c Config) FetchToken(ctx context.Context, client *http.Client) (*Token, er
 
 // Gateway 取 wss 连接地址。
 func (c Config) Gateway(ctx context.Context, client *http.Client, accessToken string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiBase()+"/gateway", nil)
+	gwURL := c.GatewayURLOverride
+	if gwURL == "" {
+		gwURL = c.apiBase() + "/gateway"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gwURL, nil)
 	if err != nil {
 		return "", err
 	}
@@ -151,9 +205,13 @@ func (m *Inbound) Sender() string {
 }
 
 // SendResult 是发消息的响应。
+//
+// Timestamp 实测是 RFC3339 字符串（"2026-12-10T02:16:12+08:00"），不是数字；
+// 写成 int64 会让整条响应解析失败，把「已经发送成功」误判成失败（真机踩过）。
 type SendResult struct {
 	ID        string `json:"id"`
-	Timestamp int64  `json:"timestamp"`
+	Timestamp string `json:"timestamp"`
+	ExtInfo   any    `json:"ext_info,omitempty"`
 }
 
 // SendText 发一条 C2C 私信。
@@ -194,9 +252,12 @@ func (c Config) SendText(ctx context.Context, client *http.Client, accessToken, 
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("qqbot send: http %d %s", resp.StatusCode, truncate(string(raw), 200))
 	}
+	// 【不再因解析失败而报错】2xx 就代表消息已经发出去了。
+	// 早期这里把解析失败当发送失败，导致「用户收到了、日志却报错」，
+	// 上层还可能因此重试造成重复投递。ID 只是附加信息，拿不到就算了。
 	var out SendResult
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("qqbot send: 解析响应 %s", truncate(string(raw), 200))
+		return &SendResult{}, nil
 	}
 	return &out, nil
 }
@@ -210,7 +271,7 @@ func (c Config) RefreshLoop(ctx context.Context, client *http.Client, onNew func
 	onNew(first.AccessToken)
 	tk := first
 	for {
-		exp := tk.ExpiresIn
+		exp := int(tk.ExpiresIn)
 		if exp <= 0 {
 			exp = 7200
 		}
@@ -262,10 +323,178 @@ func parseDispatch(fr Frame) (*Inbound, bool) {
 	return &m, true
 }
 
+// intents 返回要订阅的 intents，留空用默认值（C2C 私信）。
+func (c Config) intents() int {
+	if c.Intents == 0 {
+		return IntentsPublicMessages
+	}
+	return c.Intents
+}
+
+// Listen 连一次 QQ 网关，持续把 C2C 私信交给 onMessage，直到断线或 ctx 取消。
+//
+// 【为什么返回 error 而不是内部自动重连】
+// 重连策略（退避、要不要记日志、要不要重启整条链）属于调用方的业务决策，
+// 协议层不该替它做。这里只保证「一条连接从握手到读帧」的完整生命周期，
+// 断线就把原因返回去——和 weixin.Poll 的语义一致：调用方拿到 error 后决定
+// 退避多久、何时重连。每次重新调用 Listen 都会 FetchToken + Gateway，
+// 所以 token 过期、网关地址变化都能自然处理，不需要单独的 RefreshLoop。
+//
+// 心跳与 ACK：
+//   - 读帧循环收到 op10 Hello 后按其 heartbeat_interval 定时发 op1 心跳；
+//   - 心跳 payload 带上最近一次的 sequence（没有则 null）；
+//   - 超过 2 个心跳周期没收到 op11 ACK 就主动断线，让调用方重连。
+//     这条很重要：静默断网时 ReadMessage 会一直阻塞，心跳写却可能"成功"
+//     （数据进了内核缓冲），只有主动检测 ACK 缺失才能发现连接已死。
+func (c Config) Listen(ctx context.Context, client *http.Client, onMessage func(*Inbound) error) error {
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	tok, err := c.FetchToken(ctx, client)
+	if err != nil {
+		return err
+	}
+	wsURL, err := c.Gateway(ctx, client, tok.AccessToken)
+	if err != nil {
+		return err
+	}
+
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return fmt.Errorf("qqbot dial: %w", err)
+	}
+	defer conn.Close()
+
+	// --- 握手：等 op10 Hello，拿心跳间隔 ---
+	conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	interval := 41 * time.Second
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return fmt.Errorf("qqbot hello: %w", err)
+		}
+		var fr Frame
+		if json.Unmarshal(data, &fr) != nil {
+			continue
+		}
+		if fr.Op == opHello {
+			var hello struct {
+				HeartbeatInterval int64 `json:"heartbeat_interval"`
+			}
+			if fr.D != nil {
+				_ = json.Unmarshal(fr.D, &hello)
+			}
+			if hello.HeartbeatInterval > 0 {
+				interval = time.Duration(hello.HeartbeatInterval) * time.Millisecond
+			}
+			break
+		}
+	}
+	conn.SetReadDeadline(time.Time{})
+
+	// --- op2 Identify ---
+	// token 必须带 "QQBot " 前缀，和 HTTP API 的 Authorization 头一致；
+	// 少了前缀服务端会直接 invalid session。
+	identify := map[string]any{
+		"op": opIdentify,
+		"d": map[string]any{
+			"token":   "QQBot " + tok.AccessToken,
+			"intents": c.intents(),
+			"properties": map[string]string{
+				"$os":      "linux",
+				"$browser": "ccrush",
+				"$device":  "ccrush",
+			},
+		},
+	}
+	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := conn.WriteJSON(identify); err != nil {
+		return fmt.Errorf("qqbot identify: %w", err)
+	}
+
+	// --- 心跳 + 读帧 ---
+	var mu sync.Mutex
+	var seq int64 // 0 表示还没收到过 sequence
+	lastACK := time.Now()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				mu.Lock()
+				stale := time.Since(lastACK) > 2*interval
+				var payload any
+				if seq > 0 {
+					payload = seq
+				}
+				mu.Unlock()
+
+				if stale {
+					// 主动断开，唤醒阻塞中的 ReadMessage，触发调用方重连。
+					_ = conn.Close()
+					return
+				}
+				hm := map[string]any{"op": opHeartbeat, "d": payload}
+				conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if err := conn.WriteJSON(hm); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("qqbot read: %w", err)
+		}
+		var fr Frame
+		if json.Unmarshal(data, &fr) != nil {
+			continue
+		}
+		if fr.S != nil {
+			mu.Lock()
+			seq = *fr.S
+			mu.Unlock()
+		}
+		switch fr.Op {
+		case opDispatch:
+			m, ok := parseDispatch(fr)
+			if !ok || onMessage == nil {
+				continue
+			}
+			// 单条消息处理失败不打断整条连接：一条坏消息不该让机器人掉线。
+			// 调用方（适配层）自己保证不会返回 error。
+			_ = onMessage(m)
+		case opHeartbeatACK:
+			mu.Lock()
+			lastACK = time.Now()
+			mu.Unlock()
+		case opReconnect, opInvalidSession:
+			return fmt.Errorf("qqbot 服务端要求重连（op %d）", fr.Op)
+		}
+	}
+}
+
 // cleanInbound 剥离 <@...> 占位符。
 //
 // 关键：**纯字节操作**，绝不逐字节转 rune。曾经写成
 // `rune(s[i])` 把 UTF-8 拆成 Latin-1，中文「你好」落盘成「ä½ å¥½」。
+// CleanContent 剥离消息里的 <@...> 占位符并去掉首尾空白。
+// 供适配层在把 Inbound 转成通用消息时调用——QQ 私信正文里 @机器人会带这个占位符。
+func CleanContent(s string) string { return cleanInbound(s) }
+
 func cleanInbound(s string) string {
 	out := make([]byte, 0, len(s))
 	for i := 0; i < len(s); {
@@ -287,6 +516,3 @@ func truncate(s string, n int) string {
 	}
 	return s[:n] + "..."
 }
-
-// mu 仅为将来复用预留，当前无共享状态
-var _ = sync.Mutex{}

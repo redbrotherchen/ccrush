@@ -1,0 +1,1 @@
+import{jn as e,mt as t}from"./index-D3sPt54w.js";function n(e){return e.map(e=>({value:e.path,label:e.name&&e.name!==t(e.path)?`${e.name}（${t(e.path)}）`:t(e.path)}))}function r(t,n){if(t){if(n.some(e=>e.path===t))return t;let r=e(t,n);if(r)return r}return n[0]?.path??``}export{n,r as t};

@@ -26,7 +26,7 @@ func TestBuildIMChannelMissingConfig(t *testing.T) {
 		{"unknown", imChannelConfig{"a": "b"}, "未知渠道"},
 	}
 	for _, c := range cases {
-		_, err := buildIMChannel(c.name, c.cfg, http.DefaultClient)
+		_, err := buildIMChannel(c.name, c.cfg, http.DefaultClient, "")
 		if err == nil {
 			t.Fatalf("%s：配置不全却成功了", c.name)
 		}
@@ -50,7 +50,7 @@ func TestBuildIMChannelOK(t *testing.T) {
 		{"webhook", imChannelConfig{"secret": "a"}},
 	}
 	for _, c := range cases {
-		ch, err := buildIMChannel(c.name, c.cfg, http.DefaultClient)
+		ch, err := buildIMChannel(c.name, c.cfg, http.DefaultClient, "")
 		if err != nil {
 			t.Fatalf("%s：%v", c.name, err)
 		}
@@ -66,17 +66,17 @@ func TestBuildIMChannelOK(t *testing.T) {
 // 它们是「只能收不能回」——如果这里改成非 nil 却没实现真发送，
 // 用户会发了消息等一个永远不来的回复。宁可如实报不支持。
 func TestIMChannelReplyCapability(t *testing.T) {
-	feishu, _ := buildIMChannel("feishu", imChannelConfig{"appId": "a", "appSecret": "b", "verificationToken": "c"}, http.DefaultClient)
-	dingtalk, _ := buildIMChannel("dingtalk", imChannelConfig{"appKey": "a", "appSecret": "b"}, http.DefaultClient)
-	wecom, _ := buildIMChannel("wecom", imChannelConfig{"corpId": "a", "token": "b", "encodingAesKey": "c"}, http.DefaultClient)
-	qqbot, _ := buildIMChannel("qqbot", imChannelConfig{"appId": "a", "appSecret": "b"}, http.DefaultClient)
-	weixin, _ := buildIMChannel("weixin", imChannelConfig{"token": "a"}, http.DefaultClient)
+	feishu, _ := buildIMChannel("feishu", imChannelConfig{"appId": "a", "appSecret": "b", "verificationToken": "c"}, http.DefaultClient, "")
+	dingtalk, _ := buildIMChannel("dingtalk", imChannelConfig{"clientId": "a", "clientSecret": "b"}, http.DefaultClient, "")
+	wecom, _ := buildIMChannel("wecom", imChannelConfig{"corpId": "a", "token": "b", "encodingAesKey": "c"}, http.DefaultClient, "")
+	qqbot, _ := buildIMChannel("qqbot", imChannelConfig{"appId": "a", "appSecret": "b"}, http.DefaultClient, "")
+	weixin, _ := buildIMChannel("weixin", imChannelConfig{"token": "a"}, http.DefaultClient, "")
 
 	if feishu.Outbound() != nil {
 		t.Error("feishu 尚未实现发送，Outbound 应为 nil")
 	}
-	if dingtalk.Outbound() != nil {
-		t.Error("dingtalk 的 SendText 是群机器人凭据，与事件凭据不是一套，Outbound 应为 nil")
+	if dingtalk.Outbound() == nil {
+		t.Error("dingtalk 已改用 Stream Mode（session_webhook 回复），Outbound 不该为 nil")
 	}
 	if wecom.Outbound() != nil {
 		t.Error("wecom 尚未实现发送，Outbound 应为 nil")
@@ -94,7 +94,7 @@ func TestIMChannelReplyCapability(t *testing.T) {
 // 「能收但回不去」和「没配 url」是两件事：前者是渠道能力限制，
 // 后者是用户漏填。都不该假装能发。
 func TestWebhookOutboundNilWithoutURL(t *testing.T) {
-	ch, err := buildIMChannel("webhook", imChannelConfig{"secret": "s"}, http.DefaultClient)
+	ch, err := buildIMChannel("webhook", imChannelConfig{"secret": "s"}, http.DefaultClient, "")
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestWebhookOutboundNilWithoutURL(t *testing.T) {
 		t.Fatal("没配 url 时 Outbound 应为 nil")
 	}
 
-	ch2, err := buildIMChannel("webhook", imChannelConfig{"secret": "s", "url": "http://127.0.0.1:1/hook"}, http.DefaultClient)
+	ch2, err := buildIMChannel("webhook", imChannelConfig{"secret": "s", "url": "http://127.0.0.1:1/hook"}, http.DefaultClient, "")
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestChannelConfigTrimsSpace(t *testing.T) {
 // 微信的 -14 / -2 是很具体的语义（context_token 过期 / 配额用尽），
 // 直接把原始错误码抛给用户等于没提示。
 func TestWeixinOutboundErrorTranslation(t *testing.T) {
-	ch, _ := buildIMChannel("weixin", imChannelConfig{"token": "t"}, http.DefaultClient)
+	ch, _ := buildIMChannel("weixin", imChannelConfig{"token": "t"}, http.DefaultClient, "")
 	out := ch.Outbound()
 	if out == nil {
 		t.Fatal("weixin Outbound 不该为 nil")
@@ -169,8 +169,8 @@ func TestContainsErr(t *testing.T) {
 // 这两条路由存在只是为了「路由不缺」，语义上它们不接受 HTTP 回调。
 // 返回 501 比 404 更有信息量：说明渠道是对的，只是传输方式不同。
 func TestQQBotAndWeixinHandlersRejectHTTP(t *testing.T) {
-	qq, _ := buildIMChannel("qqbot", imChannelConfig{"appId": "a", "appSecret": "b"}, http.DefaultClient)
-	wx, _ := buildIMChannel("weixin", imChannelConfig{"token": "a"}, http.DefaultClient)
+	qq, _ := buildIMChannel("qqbot", imChannelConfig{"appId": "a", "appSecret": "b"}, http.DefaultClient, "")
+	wx, _ := buildIMChannel("weixin", imChannelConfig{"token": "a"}, http.DefaultClient, "")
 
 	for name, h := range map[string]http.HandlerFunc{
 		"qqbot":  qq.Handler(func(imInbound) {}),

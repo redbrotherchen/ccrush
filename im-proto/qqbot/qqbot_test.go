@@ -7,6 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestCleanInboundUTF8(t *testing.T) {
@@ -157,5 +160,164 @@ func TestRefreshLoopRespectsCancel(t *testing.T) {
 	err := cfg.RefreshLoop(ctx, &http.Client{Timeout: 100}, func(string) {})
 	if err == nil {
 		t.Fatal("取消后应返回错误")
+	}
+}
+
+// ---- Listen 长连测试 ----
+//
+// 用本地 WSS 服务器模拟 QQ 网关，验证握手 → Identify → 收到私信的完整流程。
+// 这里的重点不是"能连上"，而是：
+//  1. Identify 里的 token 必须带 "QQBot " 前缀（少了会被官方拒）；
+//  2. 只有 C2C_MESSAGE_CREATE 会交给 onMessage，其它事件被忽略；
+//  3. ctx 取消后 Listen 必须返回，不泄漏 goroutine。
+
+func TestListenHandshakeAndDispatch(t *testing.T) {
+	// token 服务
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "tok123", "expires_in": 7200,
+		})
+	}))
+	defer tokenSrv.Close()
+
+	// identify 帧校验结果，由 WSS 服务端写回测试
+	identifyOK := make(chan bool, 1)
+
+	upgrader := websocket.Upgrader{}
+	wss := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+
+		// 1) 发 op10 Hello，心跳间隔给 10 秒（测试里等不了太久）
+		_ = c.WriteJSON(map[string]any{
+			"op": 10,
+			"d":  map[string]any{"heartbeat_interval": 10000},
+		})
+
+		// 2) 等 op2 Identify，检查 token 前缀
+		var fr Frame
+		if err := c.ReadJSON(&fr); err != nil {
+			return
+		}
+		ok := false
+		if fr.Op == opIdentify {
+			var d struct {
+				Token   string `json:"token"`
+				Intents int    `json:"intents"`
+			}
+			if json.Unmarshal(fr.D, &d) == nil {
+				ok = d.Token == "QQBot tok123" && d.Intents == IntentsPublicMessages
+			}
+		}
+		identifyOK <- ok
+
+		// 3) 先发一个无关事件（应被忽略），再发一条 C2C 私信
+		_ = c.WriteJSON(map[string]any{
+			"op": 0, "s": 1, "t": "GROUP_AT_MESSAGE_CREATE",
+			"d": map[string]any{"content": "忽略我"},
+		})
+		_ = c.WriteJSON(map[string]any{
+			"op": 0, "s": 2, "t": "C2C_MESSAGE_CREATE",
+			"d": map[string]any{
+				"id": "m1", "content": "<@!1> 你好",
+				"author": map[string]string{"user_openid": "open1"},
+			},
+		})
+
+		// 保持连接一会儿，让客户端读到上面的帧
+		time.Sleep(300 * time.Millisecond)
+	}))
+	defer wss.Close()
+
+	// gateway 服务返回本地 wss 地址
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"url": "ws" + strings.TrimPrefix(wss.URL, "http"),
+		})
+	}))
+	defer gwSrv.Close()
+
+	cfg := Config{
+		AppID:              "app1",
+		AppSecret:          "sec1",
+		TokenURLOverride:   tokenSrv.URL,
+		GatewayURLOverride: gwSrv.URL,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	msgs := make(chan *Inbound, 2)
+	err := cfg.Listen(ctx, http.DefaultClient, func(m *Inbound) error {
+		msgs <- m
+		return nil
+	})
+	// 服务端 300ms 后关闭，Listen 应返回非 nil 的读错误，而不是卡住。
+	if err == nil {
+		t.Fatal("服务端关闭后 Listen 应返回错误，不应静默成功")
+	}
+
+	select {
+	case ok := <-identifyOK:
+		if !ok {
+			t.Fatal("Identify 帧的 token 前缀或 intents 不对")
+		}
+	default:
+		t.Fatal("没收到 Identify 帧")
+	}
+
+	select {
+	case m := <-msgs:
+		if m.Sender() != "open1" || cleanInbound(m.Content) != "你好" {
+			t.Fatalf("收到的私信不对: sender=%s content=%q", m.Sender(), m.Content)
+		}
+	default:
+		t.Fatal("没收到 C2C 私信（无关事件应被忽略，私信应被投递）")
+	}
+}
+
+func TestIntentsDefault(t *testing.T) {
+	if (Config{}).intents() != IntentsPublicMessages {
+		t.Fatal("intents 留空应默认订阅 C2C 私信")
+	}
+	if got := (Config{Intents: 123}).intents(); got != 123 {
+		t.Fatalf("显式 intents 应保留，得到 %d", got)
+	}
+}
+
+// 回归：QQ token 接口实测有时把 expires_in 返回成字符串（"96"），
+// 用 int 直接解码会整条失败，导致渠道反复报「无法解析响应」。
+func TestFetchTokenStringExpiresIn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":"96"}`))
+	}))
+	defer srv.Close()
+
+	cfg := Config{TokenURLOverride: srv.URL}
+	tok, err := cfg.FetchToken(context.Background(), http.DefaultClient)
+	if err != nil {
+		t.Fatalf("字符串 expires_in 应能解析: %v", err)
+	}
+	if tok.AccessToken != "tok" || int(tok.ExpiresIn) != 96 {
+		t.Fatalf("解析错误: %+v", tok)
+	}
+}
+
+func TestFetchTokenNumericExpiresIn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+	}))
+	defer srv.Close()
+
+	cfg := Config{TokenURLOverride: srv.URL}
+	tok, err := cfg.FetchToken(context.Background(), http.DefaultClient)
+	if err != nil {
+		t.Fatalf("数字 expires_in 应能解析: %v", err)
+	}
+	if int(tok.ExpiresIn) != 7200 {
+		t.Fatalf("解析错误: %+v", tok)
 	}
 }
