@@ -1,0 +1,427 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useAppStore } from "./store/useAppStore";
+import { getToken } from "./lib/runtime";
+import { applyPreferences, clampFont, watchSystemTheme } from "./lib/theme";
+import { installAutofillGuard } from "./lib/autofill";
+import { I18nProvider, useT } from "./lib/i18n";
+import { detectPlatform, resolveShortcut, shortcutDomContext } from "./lib/shortcuts";
+import { warmUpHighlighting } from "./lib/highlight";
+import { Sidebar } from "./components/layout/Sidebar";
+import { ChatPane } from "./components/chat/ChatPane";
+import { ShortcutsDialog } from "./components/layout/ShortcutsDialog";
+import { TokenGate } from "./components/layout/TokenGate";
+import { SystemDialogs } from "./components/common/SystemDialogs";
+import { Toast } from "./components/common/Toast";
+import { BrandMark, IconClose, IconRetry } from "./components/common/Icons";
+import { LoadingDots } from "./components/common/LoadingDots";
+import type { FeatureKey } from "./lib/sidebarFeatures";
+
+// 首屏只留壳层。设置抽屉（含全部设置页与提供商目录）、右侧栏（文件/Git/终端）、
+// 两个对话框都在第一次打开时按需拉取——它们加起来占掉首屏包体的大半，
+// 而打开对话本身一次都不需要。
+const SettingsDrawer = lazy(() =>
+  import("./components/layout/SettingsDrawer").then((m) => ({ default: m.SettingsDrawer })),
+);
+const WorkspaceDialog = lazy(() =>
+  import("./components/layout/WorkspaceDialog").then((m) => ({ default: m.WorkspaceDialog })),
+);
+// 侧栏功能区打开的整页视图（插件 / MCP / 技能中心 / 自动化任务 / 历史记录）：
+// 与对话区二选一渲染，同样按需拉取。
+const FeaturePage = lazy(() =>
+  import("./components/layout/FeaturePage").then((m) => ({ default: m.FeaturePage })),
+);
+// 右侧栏（文件/Git/终端）首次打开时才拉取；之后**关掉只隐藏不卸载**，
+// 否则关一次抽屉就把标签与终端 PTY 全丢一遍（见 RightSidebarDock）。
+const RightSidebarDock = lazy(() =>
+  import("./components/right/RightSidebar").then((m) => ({ default: m.RightSidebarDock })),
+);
+
+/** 首次打开后才挂载，之后保持挂载：配合 lazy，关闭再打开不会丢表单状态。 */
+function useLazyMount(flag: boolean): boolean {
+  const [mounted, setMounted] = useState(flag);
+  useEffect(() => {
+    if (flag) setMounted(true);
+  }, [flag]);
+  return mounted || flag;
+}
+
+const COLLAPSE_KEY = "ccweb-sidebar-collapsed";
+const RIGHT_OPEN_KEY = "ccweb-right-open";
+
+function readCollapsed(): boolean {
+  try {
+    return localStorage.getItem(COLLAPSE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function readRightOpen(): boolean {
+  try {
+    return localStorage.getItem(RIGHT_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export default function App() {
+  const settings = useAppStore((s) => s.settings);
+  const locale = settings?.locale === "en" ? "en" : "zh";
+
+  useEffect(() => {
+    applyPreferences(settings);
+    return watchSystemTheme(() => applyPreferences(settings));
+  }, [settings]);
+
+  // 地址/密钥输入框不该被浏览器当成登录表单；只装一次，动态节点由 observer 处理。
+  useEffect(() => installAutofillGuard(), []);
+
+  return (
+    <I18nProvider locale={locale}>
+      <AppShell />
+    </I18nProvider>
+  );
+}
+
+function AppShell() {
+  const t = useT();
+  const info = useAppStore((s) => s.info);
+  const loading = useAppStore((s) => s.loading);
+  const error = useAppStore((s) => s.error);
+  const bootstrap = useAppStore((s) => s.bootstrap);
+  const clearError = useAppStore((s) => s.clearError);
+  const activeId = useAppStore((s) => s.activeId);
+  const sessions = useAppStore((s) => s.sessions);
+  const conversations = useAppStore((s) => s.conversations);
+  const currentWorkspace = useAppStore((s) => s.currentWorkspace);
+  // 「中断本轮」与速查面板里灰掉那一行都要知道这一轮在不在跑。取法与 `ChatPane`
+  // 同一条（`states` 是会话级真源，`sessions` 那份是列表里的快照）；两边都缺时按
+  // 空闲算——宁可让那颗键静默无效，也不能让它中断一个不存在的回合。
+  const activeState = useAppStore((s) =>
+    s.activeId ? (s.states[s.activeId] ?? s.sessions.find((row) => row.id === s.activeId)?.state ?? "idle") : "idle",
+  );
+  const busy = activeState === "busy";
+
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"general" | "im" | undefined>(undefined);
+  const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  /** 侧栏功能区当前打开的整页视图；null = 回到对话区。 */
+  const [view, setView] = useState<FeatureKey | null>(null);
+  const [tokenEpoch, setTokenEpoch] = useState(0);
+  const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [rightOpen, setRightOpen] = useState(readRightOpen);
+  const subagentView = useAppStore((s) => s.subagentView);
+  const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
+  const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen);
+
+  // 三个模态首次打开才加载代码；之后保持挂载，行为和以前一致。
+  const settingsMounted = useLazyMount(settingsOpen);
+  const workspaceMounted = useLazyMount(workspaceOpen);
+  const viewMounted = useLazyMount(view !== null);
+  /**
+   * 右侧栏同理：**首次打开才拉取它的 chunk**。
+   *
+   * `lazy()` 只推迟到「第一次渲染」，不推迟到「第一次可见」——无条件渲染
+   * `<RightSidebarDock>` 时，它自己虽然 `mounted=false` 直接 return null，但模块
+   * （文件 / Git / 子代理面板，95 KB）已经下载并求值了。冷启动实测它和入口 619 KB
+   * 一起进首屏，而打开一条对话一次都不需要它。
+   */
+  const rightMounted = useLazyMount(rightOpen);
+
+  // 聊天里点「查看对话」：右侧栏可能还没开，这里替用户打开。
+  useEffect(() => {
+    if (subagentView) setRightOpen(true);
+  }, [subagentView]);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap, tokenEpoch]);
+
+  /**
+   * 语法高亮的首次编译（约 0.3s）放到空闲时做：否则它会落在「正文里第一块代码要
+   * 渲染」的那一帧上，表现是正文先出一段白、再刷成有色。
+   *
+   * **只在真的有对话要显示时预热**。入口无条件预热的话，新对话页也会下这份引擎
+   * 与三套语法（实测 396 KB 原始 / 77 KB gzip），而那张页面上一条消息都没有——
+   * 冷启动首屏白付 27% 的 JS 传输。发第一条消息时 `activeId` 才出现，那时预热不迟；
+   * 代码块本身也仍然会按需触发（`highlightLines` 在引擎缺席时自己发起加载）。
+   */
+  useEffect(() => {
+    if (activeId) warmUpHighlighting();
+  }, [activeId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RIGHT_OPEN_KEY, rightOpen ? "1" : "0");
+    } catch {
+      /* 隐私模式 */
+    }
+  }, [rightOpen]);
+
+  const toggleCollapse = useCallback(() => {
+    setCollapsed((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem(COLLAPSE_KEY, next ? "1" : "0");
+      } catch {
+        /* 忽略隐私模式 */
+      }
+      return next;
+    });
+  }, []);
+
+  /**
+   * 应用级快捷键（A 档：固定键位，见 `lib/shortcuts`）。
+   *
+   * 挂在 `window` 的**冒泡阶段**，而且在 `defaultPrevented` 之后判——输入框的
+   * `@` / `/` 补全、`Dialog` / `Menu` 的 Esc、终端里的所有键都已经在各自的
+   * handler 里处理过，这里只是最后一道。
+   *
+   * 全部状态用 ref 读最新值：这个 effect 只在挂载时跑一次（`toggleCollapse` 已
+   * 经是 `useCallback` 的空依赖函数，稳定的）。把 `busy` / `shortcutsOpen` 放进
+   * 依赖里，每次那一轮状态一变就要摘一次监听再挂一次——键盘事件随时可能落在那个
+   * 窗口里。
+   */
+  const latest = useRef({ busy });
+  latest.current = { busy };
+  // 平台在一次页面生命周期里不会变（换设备就是换个页面），算一次就够。
+  const platform = useMemo(() => detectPlatform(), []);
+
+  useEffect(() => {
+    const handle = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const state = latest.current;
+      const dom = shortcutDomContext(e.target as Element | null);
+      const store = useAppStore.getState();
+      const id = resolveShortcut(
+        e,
+        // `helpOpen` 现读 store：速查面板打开之后这个 effect 不会重跑，
+        // 塞进 `latest` 又得为它多维护一个字段——而它本来就是 store 里的值。
+        { ...dom, helpOpen: store.shortcutsOpen, busy: state.busy },
+        platform,
+      );
+      if (!id) return;
+      // 认领之后必须 preventDefault：否则 `Mod+Alt+N` 还会继续往浏览器/宿主走
+      // （Firefox 的 `Alt` 菜单、某些宿主的自定义手势）。
+      e.preventDefault();
+      switch (id) {
+        case "help":
+          store.setShortcutsOpen(!store.shortcutsOpen);
+          break;
+        case "newChat":
+          // 从功能区整页视图回来：不回来的话新对话建好了，屏幕上还是插件页。
+          setView(null);
+          void store.createSession();
+          break;
+        case "toggleSidebar":
+          toggleCollapse();
+          break;
+        case "toggleRight":
+          setRightOpen((open) => !open);
+          break;
+        case "focusComposer":
+          setView(null);
+          store.requestFocusComposer();
+          break;
+        case "settings":
+          setSidebarOpen(false);
+          setSettingsTab(undefined);
+          setSettingsOpen(true);
+          break;
+        case "interrupt":
+          store.interrupt();
+          break;
+        case "fontUp":
+        case "fontDown": {
+          // 与设置页那两颗按钮同一口径：夹在 12–20（`clampFont`），字号是后端设置，
+          // 所以这里走同一条 `saveSettings`——两处各算一份只会让边界漂移。
+          const current = clampFont(store.settings?.font_size ?? 15);
+          const next = clampFont(current + (id === "fontUp" ? 1 : -1));
+          if (next !== current) void store.saveSettings({ font_size: next });
+          break;
+        }
+      }
+    };
+    window.addEventListener("keydown", handle);
+    return () => window.removeEventListener("keydown", handle);
+  }, [toggleCollapse, platform]);
+
+  // 任何 API 回 unauthorized（没凭据 / 密码被改 / 从 unix 入口换到 TCP 端口）
+  // 都必须进入鉴权页，而不是停在「无法连接服务」或让界面继续显示错误条。
+  // 本地即使存着旧凭据也要让用户重新输入。
+  const unauthorized = (error ?? "").toLowerCase().includes("unauthorized");
+  if (!loading && unauthorized) {
+    return <TokenGate onSaved={() => setTokenEpoch((n) => n + 1)} stale={Boolean(getToken())} />;
+  }
+
+  if (!info) {
+    return (
+      <div className="flex h-[100dvh] flex-col items-center justify-center gap-4 bg-canvas px-6 text-center">
+        <BrandMark size={40} className="text-ink" />
+        <div>
+          <p className="text-[15px] font-medium text-ink">
+            {/* 末尾三颗点会依次亮起（`common/LoadingDots`）：这句提示在慢网络下能挂
+                好几秒，静止的「…」读起来就是卡住了。点由组件给出，所以这里的文案
+                自己**不带**省略号——两者叠在一起会变成四个点。 */}
+            {loading ? (
+              // 三颗点**绝对定位挂在文字右沿之外**，不占文字流的宽度。
+              // 它们留在流里的话，居中的是「文字 + 点」这个整体，文字本身会偏左
+              // 12px 左右——加载页上看得出的歪。现在居中的只有文字。
+              <span className="relative inline-block">
+                {t("正在连接服务", "Connecting")}
+                <LoadingDots className="absolute inset-y-0 left-full" />
+              </span>
+            ) : (
+              t("无法连接服务", "Cannot connect")
+            )}
+          </p>
+          {/* 首屏只在**真的失败**时补一行原因。加载中不写「正在加载配置与会话列表」：
+              上面那句「正在连接服务」加三颗跳动的点已经说了同一件事，而它转瞬即逝，
+              多一行只是闪一下的字。 */}
+          {error && <p className="mt-1 max-w-md break-words text-[12px] leading-relaxed text-muted">{error}</p>}
+        </div>
+        {!loading && (
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => void bootstrap()}
+              className="flex items-center gap-1.5 rounded-full border border-line-strong px-4 py-2 text-[12px] font-medium text-ink hover:bg-panel-strong"
+            >
+              <IconRetry size={14} />
+              {t("重试", "Retry")}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // 后端要求鉴权但本地没有令牌：先拦一道。
+  if (info.auth_required && !getToken()) {
+    return <TokenGate onSaved={() => setTokenEpoch((n) => n + 1)} />;
+  }
+
+  const openSettings = () => {
+    setSidebarOpen(false);
+    setSettingsTab(undefined);
+    setSettingsOpen(true);
+  };
+  const openWorkspace = () => {
+    setSidebarOpen(false);
+    setWorkspaceOpen(true);
+  };
+  /**
+   * 功能区入口：打开对应的整页视图（再点一次回到对话）。移动端先收起抽屉，
+   * 整页视图就铺满屏幕；桌面端左侧栏保留、入口在原地高亮。
+   */
+  const openFeature = (key: FeatureKey) => {
+    setSidebarOpen(false);
+    setView((prev) => (prev === key ? null : key));
+  };
+
+  const rightCwd =
+    conversations.find((c) => c.id === activeId)?.cwd ??
+    sessions.find((s) => s.id === activeId)?.cwd ??
+    currentWorkspace;
+  const toggleRight = () => setRightOpen((v) => !v);
+
+  return (
+    <div className="flex h-[100dvh] overflow-hidden bg-canvas">
+      <div className="hidden md:flex">
+        <Sidebar
+          collapsed={collapsed}
+          onToggleCollapse={toggleCollapse}
+          onOpenSettings={openSettings}
+          onAddWorkspace={openWorkspace}
+          onOpenFeature={openFeature}
+          activeFeature={view}
+          onOpenChat={() => setView(null)}
+        />
+      </div>
+
+      {sidebarOpen && (
+        <div className="fixed inset-0 z-40 md:hidden">
+          {/* 遮罩必须自己铺满视口：不要依赖 flex-1，否则侧栏宽度变化时会留出未遮罩的条带。 */}
+          <button
+            type="button"
+            aria-label={t("关闭侧栏", "Close sidebar")}
+            className="absolute inset-0 h-full w-full bg-black/35"
+            onClick={() => setSidebarOpen(false)}
+          />
+          <div className="relative z-10 h-full w-[86vw] max-w-[330px] shadow-2xl">
+            <Sidebar
+              onClose={() => setSidebarOpen(false)}
+              onOpenSettings={openSettings}
+                  onAddWorkspace={openWorkspace}
+              onOpenFeature={openFeature}
+              activeFeature={view}
+              onOpenChat={() => setView(null)}
+            />
+          </div>
+        </div>
+      )}
+
+      <main className="min-w-0 flex-1">
+        {/* 对话区始终挂载（切走只 hidden）：输入框草稿、滚动位置、WS 连接都留着，
+            回到对话时不会重连、也不会被「回放转录」冲掉正在写的内容。 */}
+        <div className={view ? "hidden" : "h-full"}>
+          <ChatPane
+            onToggleSidebar={() => setSidebarOpen(true)}
+            onAddWorkspace={openWorkspace}
+            rightOpen={rightOpen}
+            onToggleRight={toggleRight}
+          />
+        </div>
+        {view && (
+          <div className="h-full">
+            <Suspense fallback={null}>
+              {viewMounted && (
+                <FeaturePage view={view} cwd={rightCwd} onClose={() => setView(null)} onOpenSidebar={() => setSidebarOpen(true)} />
+              )}
+            </Suspense>
+          </div>
+        )}
+      </main>
+
+      {/* 标签页由右侧栏自己管：文件 / Git / 每个终端各一个标签，切走不卸载。
+          收起侧栏、或者功能区整页视图盖住它时**都只隐藏**（`display: none`）：
+          卸载等于 SIGHUP 掉里面的终端 shell，标签与当前选中项也一并丢失。 */}
+      <Suspense fallback={null}>
+        {rightMounted && (
+          <RightSidebarDock open={rightOpen} covered={view !== null} cwd={rightCwd} onClose={() => setRightOpen(false)} />
+        )}
+      </Suspense>
+
+      <Suspense fallback={null}>
+        {settingsMounted && (
+          <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} initialTab={settingsTab} />
+        )}
+        {workspaceMounted && <WorkspaceDialog open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} />}
+      </Suspense>
+      {/* 快捷键速查（`Mod+/` 或设置 → 通用那一行）。挂在这里而不是设置抽屉里：
+          抽屉关着的时候它也要能打开。 */}
+      <ShortcutsDialog
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        platform={platform}
+        busy={busy}
+      />
+      {/* 全局确认 / 输入框（替代 window.confirm / prompt），由这里挂一次 */}
+      <SystemDialogs />
+      <Toast />
+
+      {/* 提示条放顶部：底部会压住输入卡和它的提示行，而错误恰恰需要用户一边看一边改。 */}
+      {error && (
+        <div className="fixed inset-x-3 top-[calc(env(safe-area-inset-top,0px)+68px)] z-[45] md:left-1/2 md:right-auto md:w-auto md:-translate-x-1/2">
+          <div className="flex items-start gap-2 rounded-xl bg-ink px-3.5 py-2.5 text-[12px] text-canvas shadow-xl">
+            <span className="min-w-0 flex-1 break-words">{error}</span>
+            <button type="button" onClick={clearError} className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100" aria-label={t("关闭提示", "Dismiss")}>
+              <IconClose size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

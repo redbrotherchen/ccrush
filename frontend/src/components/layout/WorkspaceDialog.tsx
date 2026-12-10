@@ -1,0 +1,368 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useAppStore } from "../../store/useAppStore";
+import { useDirsStore } from "../../store/useDirsStore";
+import type { FsPickListing } from "../../transport/types";
+import { baseName } from "../../lib/labels";
+import { authorizeFnosDir, pickFnosDir } from "../../lib/fnos";
+import { useT } from "../../lib/i18n";
+import { Button } from "../common/Button";
+import { Dialog } from "../common/Dialog";
+import { askPrompt } from "../common/SystemDialogs";
+import { IconChevronRight, IconFolder, IconFolderPlus, IconSearch } from "../common/Icons";
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+}
+
+/**
+ * 添加授权目录：服务端目录浏览器。
+ *
+ * 与 DSH 的「Select Workspace Directory」一致：路径输入 + 目录列表 +
+ * 「显示隐藏目录」+ 底部确认。授权成功后后端会把它设为当前工作区，
+ * store 紧接着 ensure 一个 claude 会话。
+ */
+export function WorkspaceDialog({ open, onClose }: Props) {
+  const t = useT();
+  const workspaces = useAppStore((s) => s.workspaces);
+  const currentWorkspace = useAppStore((s) => s.currentWorkspace);
+  const workspaceRoot = useAppStore((s) => s.workspaceRoot);
+  const workspaceBusy = useAppStore((s) => s.workspaceBusy);
+  const browseDirs = useAppStore((s) => s.browseDirs);
+  const addWorkspace = useAppStore((s) => s.addWorkspace);
+  const mkdirDir = useAppStore((s) => s.mkdirDir);
+  const probeDir = useAppStore((s) => s.probeDir);
+  // 飞牛那边的「已授权目录」：它就是最准确的快捷入口，打开弹窗时查一次。
+  const fnosDirs = useDirsStore((s) => s.dirs);
+  const loadFnosDirs = useDirsStore((s) => s.load);
+
+  const [path, setPath] = useState("");
+  const [listing, setListing] = useState<FsPickListing | null>(null);
+  const [hidden, setHidden] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [authorizing, setAuthorizing] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  // 目录浏览的请求序号：用户连点几个目录时，先发的请求可能后回来，
+  // 把列表覆盖成他已经离开的那个目录。
+  const loadSeq = useRef(0);
+  const load = async (p: string, showHidden = hidden) => {
+    const seq = ++loadSeq.current;
+    setLoading(true);
+    setErr(null);
+    setPath(p);
+    try {
+      const r = await browseDirs(p, showHidden);
+      if (seq !== loadSeq.current) return;
+      setListing(r);
+      setPath(r.path);
+    } catch (e) {
+      if (seq !== loadSeq.current) return;
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === loadSeq.current) setLoading(false);
+    }
+  };
+
+  // 「已授权目录」= 飞牛授权列表 + 已登记的工作区（同一目录只出现一次）。
+  // **这一栏只用于跳转**：撤销授权是「设置 → 目录」的事，这里不放删除按钮——
+  // 应用自己的安装目录也在列表里（ClaudeCode），在这里顺手删掉等于自断手脚。
+  const shortcuts = useMemo(() => {
+    const out: { path: string; name: string }[] = [];
+    const seen = new Set<string>();
+    for (const w of workspaces) {
+      if (seen.has(w.path)) continue;
+      seen.add(w.path);
+      out.push({ path: w.path, name: w.name });
+    }
+    for (const dir of fnosDirs) {
+      if (seen.has(dir)) continue;
+      seen.add(dir);
+      out.push({ path: dir, name: baseName(dir) });
+    }
+    return out;
+  }, [workspaces, fnosDirs]);
+
+  useEffect(() => {
+    if (!open) return;
+    setErr(null);
+    setHidden(false);
+    void load(currentWorkspace || workspaceRoot || "", false);
+    // 「已授权目录」每次都现查：用户可能在别处（飞牛桌面 / 设置 → 目录）改过授权。
+    void loadFnosDirs();
+    // 只在打开时初始化；后续输入由用户控制。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  if (!open) return null;
+
+  // 用户可能改了输入框但没点「前往」；提交时以输入框为准，避免
+  // 把当前列表目录当成目标授权出去。
+  const target = (path.trim() || listing?.path || "").trim();
+  const busy = authorizing || workspaceBusy;
+
+  // 应用用户已经能读写的目录（应用自己的数据目录、用户授权过的共享、刚建的空文件夹）
+  // 不必再申请一次 ACL：能进能选却还要去飞牛确认页点一下，是纯噪音。
+  // 探测本身失败时按「未授权」处理，交给飞牛授权兜底，不要因为探测挂了就加不了目录。
+  const dirReady = async (p: string) => {
+    try {
+      return (await probeDir(p)).writable;
+    } catch (e) {
+      console.warn("[fnos] 目录权限探测失败，按未授权处理", e);
+      return false;
+    }
+  };
+
+  const submit = async () => {
+    if (!target) return;
+    setErr(null);
+    setAuthorizing(true);
+    try {
+      if (await dirReady(target)) {
+        if (await addWorkspace(target)) {
+          void loadFnosDirs();
+          onClose();
+        }
+        return;
+      }
+      // 写不进去才请飞牛把该目录的 ACL 授予应用用户：ACL 没写进去，
+      // claude 起来后读写真目录会被 trim_acl 拒掉（表现为一切都没权限）。
+      const verdict = await authorizeFnosDir(target);
+      if (verdict.state === "denied") {
+        setErr(
+          verdict.reason === "cancel"
+            ? t("已取消飞牛目录授权，未添加工作区。", "fnOS authorization cancelled; the directory was not added.")
+            : t(`飞牛目录授权失败：${verdict.message}`, `fnOS authorization failed: ${verdict.message}`),
+        );
+        return;
+      }
+      if (verdict.state === "skipped") {
+        // 宿主桥接拿不到（直连端口 / 宿主握手超时）：这次授权没发生，目录仍然不可写。
+        // **不能继续 addWorkspace**——claim 一个应用用户写不了的目录，crush 建自己的
+        // `.crush` 数据目录时会被系统拒掉，回的是那一串英文 mkdir 报错，用户只看到
+        // 「添加飞牛授权目录失败」。这里直接说清楚该怎么做。
+        console.warn("[fnos] 跳过飞牛目录授权:", verdict.reason);
+        setErr(
+          t(
+            `这个目录应用用户不可写，需要先由飞牛授权：请点「选择飞牛目录」按钮挑选并确认，或到「设置 → 目录 → 添加目录」里授权；也可以直接选一个应用自己能写的子目录（例如 /vol2/1000/deepseek 下新建的目录）。`,
+            `The app user cannot write this folder, so it needs fnOS authorization first: use "Choose fnOS folder" to pick and confirm it, or authorize it under Settings → Folders → Add folder; alternatively pick a folder the app can already write (such as one you create under /vol2/1000/deepseek).`,
+          ),
+        );
+        return;
+      }
+      // 授权回来了不等于真能写：ACL 可能只覆盖部分层级，或者宿主回的是成功但没落到
+      // 这个路径。再探一次，别把「授权成功」当成「能建工作区」。
+      if (!(await dirReady(target))) {
+        setErr(
+          t(
+            `飞牛已返回授权，但应用用户仍然写不进这个目录。请确认授权的是该目录本身（不是它的上级），或改用 /vol2/1000/deepseek 下的子目录。`,
+            `fnOS reported authorization, but the app user still cannot write here. Make sure you authorized this folder itself (not its parent), or use a subfolder under /vol2/1000/deepseek.`,
+          ),
+        );
+        return;
+      }
+      if (await addWorkspace(target)) {
+        void loadFnosDirs();
+        onClose();
+      }
+    } finally {
+      setAuthorizing(false);
+    }
+  };
+
+  // 「选择飞牛目录」：用户自己挑，挑完即授权（飞牛选择器本身就是授权入口）。
+  // 挑完只在弹窗里进入该目录，登记工作区交给用户再点「添加」——那时探测已经能写，
+  // 不会再弹第二次确认；用户也可以挑完先看看里面有什么再决定。
+  const pickFnos = async () => {
+    setErr(null);
+    setAuthorizing(true);
+    try {
+      const picked = await pickFnosDir({
+        title: t("选择工作区目录", "Choose a workspace directory"),
+        // 挑完只是进到这个目录，真正登记要回到弹窗点「添加」，按钮文案别误导。
+        okText: t("选择", "Choose"),
+      });
+      if (picked.state === "skipped") {
+        setErr(
+          picked.reason === "bridge"
+            ? t("飞牛宿主连接不可用，请稍后重试，或在上方浏览目录后点「添加」。", "The fnOS host is not responding; retry later, or browse above and use Add.")
+            : t("当前不在飞牛宿主中，无法打开飞牛目录选择器；可在上方浏览目录后点「添加」。", "Not running inside fnOS, so the fnOS picker is unavailable; browse above and use Add instead."),
+        );
+        return;
+      }
+      if (picked.state === "denied") {
+        if (picked.reason === "message") setErr(t(`飞牛目录选择失败：${picked.message}`, `fnOS directory pick failed: ${picked.message}`));
+        return;
+      }
+      // 选择器本身就是授权入口：挑完刷新一次列表，芯片里马上能看到它。
+      void loadFnosDirs();
+      await load(picked.path);
+    } finally {
+      setAuthorizing(false);
+    }
+  };
+
+  // 「新建文件夹」：在当前浏览的目录下建一层，然后直接进去。
+  const mkdir = async () => {
+    const parent = (listing?.path || path).trim();
+    if (!parent) return;
+    const name = await askPrompt({
+      title: t("新建文件夹", "New folder"),
+      message: t(`将在 ${parent} 下创建一层文件夹。`, `Creates one folder under ${parent}.`),
+      placeholder: t("文件夹名称", "Folder name"),
+      confirmText: t("创建", "Create"),
+    });
+    if (name === null || name.trim() === "") return;
+    setErr(null);
+    setLoading(true);
+    try {
+      const created = await mkdirDir(parent, name);
+      await load(created);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const toggleHidden = (v: boolean) => {
+    setHidden(v);
+    void load(path, v);
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      label={t("添加授权目录", "Add authorized directory")}
+      title={t("添加授权目录", "Add authorized directory")}
+      size="lg"
+      sheet
+      bodyScroll={false}
+      bodyClassName="flex min-h-0 flex-1 flex-col"
+      footer={
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" size="sm" icon={<IconFolder size={14} />} disabled={busy || loading} onClick={() => void pickFnos()}>
+              {t("选择飞牛目录", "Choose in fnOS")}
+            </Button>
+            <Button variant="secondary" size="sm" icon={<IconFolderPlus size={14} />} disabled={busy || loading || !target} onClick={() => void mkdir()}>
+              {t("新建文件夹", "New folder")}
+            </Button>
+            <label className="ml-auto flex items-center gap-1.5 text-[11px] text-muted">
+              <input type="checkbox" checked={hidden} onChange={(e) => toggleHidden(e.target.checked)} className="accent-[var(--c-brand)]" />
+              {t("显示隐藏目录", "Show hidden")}
+            </label>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <Button variant="secondary" onClick={onClose}>
+              {t("取消", "Cancel")}
+            </Button>
+            <Button variant="primary" icon={<IconFolderPlus size={14} />} disabled={!target || busy || loading} onClick={() => void submit()}>
+              {busy ? t("授权中…", "Authorizing…") : t("添加", "Add")}
+            </Button>
+          </div>
+        </div>
+      }
+    >
+      <div className="border-b border-line px-4 py-3">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void load(path);
+          }}
+          className="flex items-center gap-2"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-[10px] border border-line-strong bg-canvas px-2.5 py-1.5 focus-within:border-brand/60">
+            <IconFolder size={15} className="shrink-0 text-muted" />
+            <input
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder="/path/to/workspace"
+              spellCheck={false}
+              className="min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none placeholder:text-faint"
+              aria-label={t("目录路径", "Directory path")}
+            />
+          </div>
+          <Button type="submit" variant="secondary" size="sm" icon={<IconSearch size={14} />} disabled={loading}>
+            {t("前往", "Go")}
+          </Button>
+        </form>
+
+        {err && <p className="mt-2 rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-danger dark:bg-rose-950/30">{err}</p>}
+      </div>
+
+      <div className="dsh-scroll min-h-0 flex-1 overflow-y-auto px-2 py-2">
+        {listing?.parent && listing.parent !== listing.path && (
+          <button
+            type="button"
+            onClick={() => void load(listing.parent)}
+            className="side-row mb-0.5 text-muted"
+            title={listing.parent}
+          >
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-panel-strong text-[13px]">..</span>
+            <span className="text-[12px]">{t("上一级", "Parent")}</span>
+          </button>
+        )}
+        {loading && !listing && <p className="px-3 py-6 text-center text-[12px] text-muted">{t("正在读取目录…", "Reading directory…")}</p>}
+        {listing && listing.entries.length === 0 && !loading && (
+          // 空列表有两种原因，别混成一句「没有子目录」：fnOS 的 /vol2 与 /vol2/1000
+          // 对应用用户是 711（可穿越、不可列），能进去但列不出内容。以前这里一律
+          // 说「没有子目录」，用户会以为盘真的是空的，反复去翻。后端把 os.ReadDir
+          // 的错带回 listing.error，这里照实说，并指一条能走通的路（直接手打路径）。
+          listing.error ? (
+            <div className="px-3 py-6 text-center">
+              <p className="text-[12px] text-warn">{listing.error}</p>
+              <p className="mt-2 text-[11px] text-muted">
+                {t(
+                  "上面地址栏可以直接输入完整路径再点「前往」授权——读不出的目录仍然可以授权。",
+                  "Type the full path in the bar above and hit Go — a directory you cannot list can still be authorized.",
+                )}
+              </p>
+            </div>
+          ) : (
+            <p className="px-3 py-8 text-center text-[12px] text-muted">{t("这个目录下没有子目录。", "No subdirectories here.")}</p>
+          )
+        )}
+        {listing?.entries.map((entry) => (
+          <button
+            key={entry.path}
+            type="button"
+            onClick={() => void load(entry.path)}
+            onDoubleClick={() => void load(entry.path)}
+            className="side-row text-ink-2"
+            title={entry.path}
+          >
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
+              <IconFolder size={15} />
+            </span>
+            <span className="truncate text-[12.5px]">{entry.name}</span>
+            <IconChevronRight size={14} className="ml-auto shrink-0 text-faint" />
+          </button>
+        ))}
+      </div>
+
+      {shortcuts.length > 0 && (
+        <div className="shrink-0 border-t border-line px-4 py-2">
+          <p className="mb-1 text-[10px] text-faint">{t("已授权目录", "Authorized directories")}</p>
+          <div className="dsh-scroll flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+            {shortcuts.map((item) => (
+              <button
+                key={item.path}
+                type="button"
+                onClick={() => void load(item.path)}
+                className={`max-w-[12rem] truncate rounded-full border px-2 py-0.5 text-[10px] ${
+                  item.path === currentWorkspace ? "border-brand/40 bg-brand-soft text-brand" : "border-line text-muted hover:bg-panel-strong"
+                }`}
+                title={item.path}
+                aria-label={t(`进入 ${item.path}`, `Open ${item.path}`)}
+              >
+                {item.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </Dialog>
+  );
+}

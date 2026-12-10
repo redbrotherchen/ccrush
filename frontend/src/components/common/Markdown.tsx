@@ -1,0 +1,540 @@
+import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
+import { isPreviewableImage, resolveMedia } from "../../lib/markdownMedia";
+import { rawFileUrl } from "../../lib/runtime";
+import { CodeBlock } from "./CodeBlock";
+
+interface Segment {
+  type: "text" | "code";
+  lang?: string;
+  content: string;
+}
+
+/**
+ * 正文里的图片要能落到工作区文件上，需要两样东西：解析基准（会话 cwd）和
+ * 「点开看大图」的回调。用 context 而不是逐层传参：MessageList 是 memo 化的，
+ * 多一个对象 prop 会让每条例消息都跟着重渲染。
+ *
+ * 没有 provider 时（FilesPanel 的 md 预览、单测）图片语法退回「! 加死链」的旧行为。
+ */
+export interface MarkdownMedia {
+  /** 会话工作目录的绝对路径；相对地址按它解析。 */
+  cwd: string;
+  /**
+   * 打开大图。
+   * `src` 是已经可以直接给 <img> 的地址；`rel` 只在来源是工作区文件时存在，
+   * 有它才能在右侧栏按路径打开预览（data URI 没有对应文件）。
+   */
+  open: (image: { src: string; alt: string; rel?: string | undefined }) => void;
+}
+
+export const MarkdownMediaContext = createContext<MarkdownMedia | null>(null);
+
+/** 按 ``` 围栏切分文本；未闭合的围栏按普通文本处理，避免整段丢失。 */
+export function splitFences(text: string): Segment[] {
+  const out: Segment[] = [];
+  const re = /```([\w+-]*)\n?([\s\S]*?)```/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out.push({ type: "text", content: text.slice(last, m.index) });
+    out.push({ type: "code", lang: m[1] || undefined, content: m[2] });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push({ type: "text", content: text.slice(last) });
+  return out.length > 0 ? out : [{ type: "text", content: text }];
+}
+
+/** 只放行 http(s)/mailto 与相对地址：Markdown 里的链接来自模型输出，不能当脚本入口。 */
+function safeHref(raw: string): string | undefined {
+  const u = raw.trim();
+  if (!u) return undefined;
+  if (/^(?:https?:|mailto:)/i.test(u)) return u;
+  // 没有协议头的按相对地址处理（`#anchor`、`./a.md`）。
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(u)) return u;
+  return undefined;
+}
+
+// 行内标记：代码 > 图片 > 链接 > 粗体 > 删除线 > 斜体。
+// 代码排在最前，里面的 * 和 _ 才不会被当成标记；下划线强调要求词边界，
+// 否则 my_file_name.txt 这种文件名会被拆成斜体。
+// 图片必须排在链接之前：`![alt](src)` 里的 `[alt](src)` 也是合法链接写法，
+// 顺序反了就会渲染成「一个感叹号 + 一条链接」。
+const INLINE_RE =
+  /(`[^`]+`)|(!\[[^\]\n]*\]\([^)\s]+\))|(\[[^\]\n]+\]\([^)\s]+\))|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(~~[^~\n]+~~)|((?<![\w*])\*[^*\n]+\*(?![\w*]))|((?<![\w_])_[^_\n]+_(?![\w_]))/g;
+
+const IMAGE_RE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
+
+/**
+ * 正文图片：加载失败时退回字面语法。
+ *
+ * 地址是模型写的，文件可能根本不存在、也可能不在 /api/fs/raw 的白名单里。
+ * 破图（浏览器默认的缺省图标）会被当成「界面坏了」，所以失败就退回原文，
+ * 让人一眼看出是路径写错了而不是应用出了问题。
+ */
+function MarkdownImage({ src, alt, raw, onOpen }: {
+  src: string;
+  alt: string;
+  raw: string;
+  onOpen?: (() => void) | undefined;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <span className="text-muted">{raw}</span>;
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      onError={() => setFailed(true)}
+      onClick={onOpen}
+      className="my-1 block max-h-80 w-auto max-w-full cursor-zoom-in rounded-lg border border-line"
+    />
+  );
+}
+
+/**
+ * 渲染一张正文图片。
+ *
+ * 只内联两种来源：工作区内的位图（走 /api/fs/raw，后端有围栏与类型白名单）
+ * 与位图 data URI。http(s) 不内联——自动加载会向第三方暴露「这条消息被看了」，
+ * 交给链接让用户自己决定。
+ */
+function renderImage(alt: string, src: string, media: MarkdownMedia | null, key: string): ReactNode {
+  const target = resolveMedia(src, media?.cwd ?? "");
+  const raw = `![${alt}](${src})`;
+  if (target.kind === "inline") {
+    return (
+      <MarkdownImage
+        key={key}
+        src={target.url}
+        alt={alt}
+        raw={raw}
+        onOpen={() => media?.open({ src: target.url, alt })}
+      />
+    );
+  }
+  if (target.kind === "workspace" && isPreviewableImage(target.rel)) {
+    const url = rawFileUrl(media?.cwd ?? "", target.rel);
+    return (
+      <MarkdownImage
+        key={key}
+        src={url}
+        alt={alt || target.rel}
+        raw={raw}
+        onOpen={() => media?.open({ src: url, alt: alt || target.rel, rel: target.rel })}
+      />
+    );
+  }
+  if (target.kind === "remote" || target.kind === "workspace") {
+    // 远程图片、非位图文件：给一个普通链接，别假装能内联。
+    const href = target.kind === "remote" ? target.url : undefined;
+    if (!href) return <span key={key}>{raw}</span>;
+    return (
+      <a
+        key={key}
+        href={href}
+        target="_blank"
+        rel="noreferrer noopener"
+        className="text-brand underline decoration-brand/40 underline-offset-2 hover:decoration-brand"
+      >
+        {alt || src}
+      </a>
+    );
+  }
+  // 解析不了就退回字面文本：宁可显示原文，也不要生成一个点开 404 的链接。
+  return <span key={key}>{raw}</span>;
+}
+
+/** 行内 `code`、图片、**bold**、*italic*、~~del~~、[链接](url)，不做 HTML 注入。 */
+export function renderInline(s: string, keyPrefix = "i", media: MarkdownMedia | null = null): ReactNode[] {
+  const out: ReactNode[] = [];
+  let last = 0;
+  let idx = 0;
+  // 每次调用都新建正则：链接文字要递归调用 renderInline，共用一个全局正则会把
+  // 外层的 lastIndex 改掉，直接死循环。
+  const re = new RegExp(INLINE_RE.source, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index > last) {
+      out.push(<span key={`${keyPrefix}-${idx++}`}>{s.slice(last, m.index)}</span>);
+    }
+    const token = m[0];
+    const key = `${keyPrefix}-${idx++}`;
+    if (m[1]) {
+      out.push(
+        // 行内代码也要能断：模型常把整条路径 / 命令写进行内代码，那一串没有断点，
+        // 不折就是横向溢出（`anywhere` 与正文同一个理由）。
+        <code
+          key={key}
+          className="rounded-md bg-panel-strong px-1 py-0.5 font-mono text-[0.86em] text-ink-2 [overflow-wrap:anywhere]"
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    } else if (m[2]) {
+      const img = IMAGE_RE.exec(token);
+      if (img) out.push(renderImage(img[1], img[2], media, key));
+      else out.push(<span key={key}>{token}</span>);
+    } else if (m[3]) {
+      const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(token);
+      const href = link ? safeHref(link[2]) : undefined;
+      if (link && href) {
+        out.push(
+          <a
+            key={key}
+            href={href}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="text-brand underline decoration-brand/40 underline-offset-2 hover:decoration-brand"
+          >
+            {renderInline(link[1], key, media)}
+          </a>,
+        );
+      } else {
+        out.push(<span key={key}>{token}</span>);
+      }
+    } else if (m[4] || m[5]) {
+      out.push(
+        <strong key={key} className="font-semibold text-ink">
+          {token.slice(2, -2)}
+        </strong>,
+      );
+    } else if (m[6]) {
+      out.push(
+        <del key={key} className="text-muted">
+          {token.slice(2, -2)}
+        </del>,
+      );
+    } else {
+      out.push(<em key={key}>{token.slice(1, -1)}</em>);
+    }
+    last = m.index + token.length;
+  }
+  if (last < s.length) out.push(<span key={`${keyPrefix}-tail`}>{s.slice(last)}</span>);
+  return out;
+}
+
+export type Block =
+  | { type: "code"; lang?: string; content: string }
+  | { type: "heading"; level: number; text: string }
+  | { type: "list"; ordered: boolean; items: { text: string; indent: number }[] }
+  | { type: "quote"; text: string }
+  | { type: "table"; head: string[]; rows: string[][] }
+  | { type: "hr" }
+  | { type: "para"; text: string };
+
+const HEADING_RE = /^(#{1,6})\s+(.*)$/;
+const HR_RE = /^(?:-{3,}|\*{3,}|_{3,})$/;
+const QUOTE_RE = /^>\s?(.*)$/;
+const UL_RE = /^(\s*)[-*+]\s+(.*)$/;
+const OL_RE = /^(\s*)\d{1,9}[.)]\s+(.*)$/;
+const FENCE_RE = /^```([\w+-]*)\s*$/;
+
+function splitRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+/** 表格分隔行：`|---|---|` / `:--|--:`。 */
+function isTableSep(line: string): boolean {
+  const s = line.trim();
+  if (!s.includes("-") || !s.includes("|")) return false;
+  return /^\|?[\s:|-]+$/.test(s);
+}
+
+/**
+ * 把正文切成块。刻意保持极简（不引第三方渲染库），但覆盖模型输出里最常见的
+ * 结构：标题、列表、表格、引用、分割线、段落、代码块。
+ */
+export function parseBlocks(text: string): Block[] {
+  const out: Block[] = [];
+  const lines = text.split("\n");
+  let para: string[] = [];
+  let i = 0;
+
+  const flush = () => {
+    if (para.length > 0) {
+      out.push({ type: "para", text: para.join("\n") });
+      para = [];
+    }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      flush();
+      i += 1;
+      continue;
+    }
+
+    // 正文段里仍可能出现围栏（例如 splitFences 未命中的缩进围栏）。
+    const fence = FENCE_RE.exec(trimmed);
+    if (fence) {
+      flush();
+      const body: string[] = [];
+      i += 1;
+      while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) {
+        body.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      out.push({ type: "code", lang: fence[1] || undefined, content: body.join("\n") });
+      continue;
+    }
+
+    const heading = HEADING_RE.exec(trimmed);
+    if (heading) {
+      flush();
+      out.push({ type: "heading", level: heading[1].length, text: heading[2].trim() });
+      i += 1;
+      continue;
+    }
+
+    if (HR_RE.test(trimmed)) {
+      flush();
+      out.push({ type: "hr" });
+      i += 1;
+      continue;
+    }
+
+    if (QUOTE_RE.test(trimmed)) {
+      flush();
+      const buf: string[] = [];
+      while (i < lines.length) {
+        const q = QUOTE_RE.exec(lines[i].trim());
+        if (!q) break;
+        buf.push(q[1]);
+        i += 1;
+      }
+      out.push({ type: "quote", text: buf.join("\n") });
+      continue;
+    }
+
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      flush();
+      const head = splitRow(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes("|")) {
+        rows.push(splitRow(lines[i]));
+        i += 1;
+      }
+      out.push({ type: "table", head, rows });
+      continue;
+    }
+
+    const ul = UL_RE.exec(line);
+    const ol = OL_RE.exec(line);
+    if (ul || ol) {
+      flush();
+      const ordered = Boolean(ol);
+      const items: { text: string; indent: number }[] = [];
+      while (i < lines.length) {
+        const cur = ordered ? OL_RE.exec(lines[i]) : UL_RE.exec(lines[i]);
+        if (!cur) break;
+        items.push({
+          indent: Math.floor(cur[1].replace(/\t/g, "  ").length / 2),
+          text: cur[2],
+        });
+        i += 1;
+      }
+      out.push({ type: "list", ordered, items });
+      continue;
+    }
+
+    para.push(line);
+    i += 1;
+  }
+  flush();
+  return out;
+}
+
+const HEADING_SIZE = [
+  "text-[19px]",
+  "text-[17px]",
+  "text-[15.5px]",
+  "text-[14px]",
+  "text-[13px]",
+  "text-[12.5px]",
+];
+
+function renderBlock(b: Block, key: number, media: MarkdownMedia | null, trailing?: ReactNode): ReactNode {
+  switch (b.type) {
+    case "code":
+      return (
+        // 代码块保留自己的横向滚动（缩进与对齐是代码的一部分，硬折会把 `if` 与
+        // 它的条件拆到两行）。这是**唯一**允许在消息里横向滚的东西：外层
+        // `MessageList` 已经 `overflow-x-hidden`，滚动只发生在这个 `pre` 里。
+        // 表格同理，见下面的 `table` 分支。
+        //
+        // 底色/前景与语法着色都在 `CodeBlock` 里：走主题令牌 + `--shiki-token-*`
+        // 变量，不再写死深色（浅色主题下那块黑板是踩过的坑）。
+        // 围栏没有语言标记时不挂那条工具条（`banner`）：正文里随手写的一行
+        // ` ``` ` 后面跟着两行示意文字，摆一条「空语言 + 复制」的带子只是噪音。
+        <CodeBlock key={key} code={b.content} lang={b.lang} trailing={trailing} banner={Boolean(b.lang)} />
+      );
+    case "heading": {
+      // 标题也要能断：模型常把一长串路径 / 文件名写在标题里，`text-ink` 那几档字号
+      // 更大，撑破的宽度也更明显。
+      const cls = `font-semibold text-ink [overflow-wrap:anywhere] ${HEADING_SIZE[Math.min(Math.max(b.level, 1), 6) - 1]}`;
+      const children = renderInline(b.text, `h${key}`, media);
+      const Tag = (`h${b.level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+      return (
+        <Tag key={key} className={cls}>
+          {children}
+          {trailing}
+        </Tag>
+      );
+    }
+    case "list": {
+      const Tag = b.ordered ? "ol" : "ul";
+      return (
+        <Tag key={key} className={`${b.ordered ? "list-decimal" : "list-disc"} space-y-1 pl-5`}>
+          {b.items.map((it, j) => (
+            // 列表项是最常出现「一整条长路径」的地方（模型爱用 `- /very/long/path…`
+            // 罗列文件），不折就是一整行横向溢出。
+            <li key={j} className="[overflow-wrap:anywhere]" style={it.indent > 0 ? { marginLeft: it.indent * 12 } : undefined}>
+              {renderInline(it.text, `l${key}-${j}`, media)}
+              {j === b.items.length - 1 && trailing}
+            </li>
+          ))}
+        </Tag>
+      );
+    }
+    case "quote":
+      return (
+        <blockquote key={key} className="border-l-2 border-line pl-3 text-muted">
+          <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+            {renderInline(b.text, `q${key}`, media)}
+            {trailing}
+          </p>
+        </blockquote>
+      );
+    case "table":
+      return (
+        // 表格这里是**内层**横向滚动：宽表有列对齐语义，逐格折行会把表读坏。
+        // 外层消息区已经 `overflow-x-hidden`，所以滚动只发生在这张表自己的容器里。
+        <div key={key}>
+          <div className="max-w-full overflow-x-auto">
+            <table className="min-w-full border-collapse text-[12.5px]">
+              <thead>
+                <tr>
+                  {b.head.map((cell, j) => (
+                    <th
+                      key={j}
+                      className="border border-line bg-panel px-2 py-1 text-left font-semibold text-ink"
+                    >
+                      {renderInline(cell, `th${key}-${j}`, media)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {b.rows.map((row, j) => (
+                  <tr key={j}>
+                    {row.map((cell, k) => (
+                      <td key={k} className="border border-line px-2 py-1 align-top text-ink-2">
+                        {renderInline(cell, `td${key}-${j}-${k}`, media)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {/* 表格没有「可以贴光标」的文本末尾（最后一行是单元格，插流式光标等于往
+              表格里塞一个不是单元格的节点）。放在表下方**同一行**（不换行），流式
+              光标因此只是跟在表格下面，不会多占一段 `space-y-3` 的间距。 */}
+          {trailing && <span className="block">{trailing}</span>}
+        </div>
+      );
+    case "hr":
+      return (
+        <div key={key}>
+          <hr className="border-line" />
+          {trailing && <span className="block">{trailing}</span>}
+        </div>
+      );
+    case "para":
+      return (
+        // `[overflow-wrap:anywhere]` 而不是 `break-words`：后者只在「单词」层面断，
+        // 而中文没有空格、长文件名/长路径/长 hash 也都没有断点——`break-words` 对它们
+        // 完全无效，那串东西会直接撑破气泡（截图里的超长文件名就是这样）。`anywhere`
+        // 只在**需要**时才断，正常段落不受影响，而且它参与 min-content 计算——这一点
+        // 决定了 flex/grid 里的这一列能不能被正确压窄。`break-all` 不给：那会在英文
+        // 单词中间随意断开，正文读起来全是碎词。
+        <p key={key} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {renderInline(b.text, `p${key}`, media)}
+          {trailing}
+        </p>
+      );
+    default:
+      return null;
+  }
+}
+
+/**
+ * Markdown → 纯文本，给**单行摘要**这类预览用（思考行的折叠摘要就是它）。
+ *
+ * 正文既然按 Markdown 渲染了，摘要就不能再把 `` ` `` 与 `**` 原样摆出来——同一句话
+ * 点开是有格式的、收起是一串标记，读起来像两段不同的文本。只剥标记，不做别的
+ * 加工（不截断、不换行归一），调用方按自己的口径处理长度。
+ */
+export function plainText(md: string): string {
+  return md
+    .replace(/```[\s\S]*?```/g, " ")
+    // 只剩半截围栏（流式正好切在开头那一行）也要剥掉，否则摘要开头是一串反引号。
+    .replace(/^\s*```[\w+-]*\s*$/gm, "")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/^\s*\d{1,9}[.)]\s+/gm, "")
+    .replace(/!\[([^\]]*)\]\([^)\s]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)\s]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(\*\*|__)([^*_]+)\1/g, "$2")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/(?<![\w*])\*([^*\n]+)\*(?![\w*])/g, "$1")
+    .replace(/(?<![\w_])_([^_\n]+)_(?![\w_])/g, "$1");
+}
+
+/**
+ * 极简 Markdown：块级结构 + 行内标记，全部走 React 节点，不碰 dangerouslySetInnerHTML。
+ *
+ * `className` 加在根节点上，用来覆盖默认的正文排版（思考过程是 12px 的灰色小字，
+ * 与回答正文的 15px 不是一档）。`chat-text` 的字号写在**根节点自己身上**，所以
+ * 光在外层套一个 `text-[12px]` 压不住它——必须从这里传进去（Tailwind 的 utilities
+ * 层排在 components 之后，同元素的 `text-[12px]` 才盖得住 `.chat-text`）。
+ *
+ * `trailing` 挂在**最后一个块的内侧**，不另起一个块：流式光标要贴在正文末尾，
+ * 作为兄弟节点挂进来会多占一行（`space-y-3` 的间距加上块级盒子），看起来像文末
+ * 空了一行、光标自己浮在下面。
+ */
+export function Markdown({
+  text,
+  className = "",
+  trailing,
+}: {
+  text: string;
+  className?: string;
+  trailing?: ReactNode;
+}) {
+  const media = useContext(MarkdownMediaContext);
+  const blocks = useMemo(() => {
+    const out: Block[] = [];
+    for (const seg of splitFences(text)) {
+      if (seg.type === "code") out.push({ type: "code", lang: seg.lang, content: seg.content });
+      else out.push(...parseBlocks(seg.content));
+    }
+    return out;
+  }, [text]);
+
+  return (
+    <div className={`chat-text space-y-3 ${className}`}>
+      {blocks.map((b, i) => renderBlock(b, i, media, i === blocks.length - 1 ? trailing : undefined))}
+    </div>
+  );
+}

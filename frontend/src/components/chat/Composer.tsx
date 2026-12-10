@@ -1,0 +1,1210 @@
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import type { CommandInfo, WireAttachment } from "../../transport/types";
+import { useAppStore } from "../../store/useAppStore";
+import { commandDescription, commandLabel, permissionLabel } from "../../lib/labels";
+import { commandKind, matchCommands, sortCommands, userCommands } from "../../lib/commands";
+import { canPickFnos, fnosHostAvailable, pickFnosFiles } from "../../lib/fnos";
+import { applyMention, formatMention, mentionPath, type MentionToken } from "../../lib/mention";
+import { MentionMenu } from "./MentionMenu";
+import { CommandMenu } from "./CommandMenu";
+import { commandIcon } from "./commandIcons";
+import { useMention, type MentionKeyEvent } from "./useMention";
+import { readDraft, writeDraft } from "../../lib/drafts";
+import {
+  readDraftAttachments,
+  writeDraftAttachments,
+  type DraftAttachmentRef,
+} from "../../lib/draftAttachments";
+import {
+  fetchDraftAttachment,
+  releaseDraftAttachment,
+  uploadDraftAttachment,
+} from "../../lib/draftAttachmentStore";
+import { resolveBusySubmit, useBusyEnter } from "../../lib/busyEnter";
+import { hasTouchPointer } from "../../lib/pointer";
+import { useLocale, useT } from "../../lib/i18n";
+import type { ModelOption } from "../../lib/providerForm";
+import {
+  ATTACHMENT_ACCEPT,
+  MAX_TOTAL_BYTES,
+  attachmentDataUrl,
+  attachmentFromBase64,
+  classifyAttachment,
+  clipboardFiles,
+  formatBytes,
+  readAttachment,
+  withPastedName,
+  toWireAttachment,
+  type PendingAttachment,
+} from "../../lib/attachments";
+import { Button } from "../common/Button";
+import { Select } from "../common/Select";
+import { askConfirm } from "../common/SystemDialogs";
+import {
+  isDangerousPermissionMode,
+  permissionModeWarning,
+  permissionModeOptionsFor,
+  sandboxModesUsable,
+  sandboxProfile,
+} from "../../lib/permissionModes";
+import { permissionModeIcon } from "../common/PermissionModeIcon";
+import { Menu, type MenuItem } from "../common/Menu";
+import { IconClock, IconClose, IconFile, IconPlus, IconSend, IconStop, IconTrash } from "../common/Icons";
+import { ModelMenu } from "./ModelMenu";
+import { ImageLightbox } from "./ImageLightbox";
+import type { QueuedPrompt } from "../../lib/queue";
+
+interface Props {
+  disabled: boolean;
+  /** 这条对话发不出去（目录未授权）：只禁用发送，保留输入框里的草稿与焦点。 */
+  sendBlocked: boolean;
+  /**
+   * 「为什么发不出去」的那句话，由 `ChatPane` 统一算（它在手边有全部上下文：
+   * 连接状态、这条对话的 cwd 有没有授权、是不是新对话页正在起进程）。
+   *
+   * 只给 `sendBlocked` 那一档用——「这条对话的目录根本没授权」不是断线也不会重连，
+   * 说成「正在重连…」是假话。
+   */
+  connHint?: string;
+  starting: boolean;
+  commands: CommandInfo[];
+  busy: boolean;
+  /** 待发送队列（回合进行中提交的消息），显示在输入框上方，可改可删。 */
+  queued: QueuedPrompt[];
+  placeholder?: string;
+  /**
+   * 草稿的键（`lib/drafts.ts` 的 `draftKeyFor(activeId, workspace)`）。
+   * 每次改动都按它落盘，重进前端（页面重载 / APP 被杀）之后还能捡回来。
+   */
+  draftKey: string;
+  modelOptions: ModelOption[];
+  selectedKey: string;
+  selectedEffort: string;
+  permissionMode: string;
+  onSelectModel: (provider: string, model: string) => void;
+  onSelectEffort: (effort: string) => void;
+  onPermissionMode: (mode: string) => void;
+  /**
+   * `@` 补全的根：会话 cwd（新对话时是当前工作区）。空串表示还没有授权目录，
+   * 此时只保留「从飞牛选择」那一行。
+   */
+  cwd: string;
+  /** 返回 false 表示没发出去（连接断开等），此时输入框必须保留草稿与附件。 */
+  onSend: (
+    text: string,
+    attachments: WireAttachment[],
+    opts?: { priority?: "now" },
+  ) => Promise<boolean>;
+  /** 只入队，不立刻写给 claude（回合进行中按 Enter 走这里）。 */
+  onQueue: (text: string, attachments: WireAttachment[]) => boolean;
+  onDropQueued: (id: string) => void;
+  /** 改一条待发送（位置不变）；正文与附件都清空时后端会把它删掉。 */
+  onEditQueued: (id: string, text: string, attachments: WireAttachment[]) => void;
+  /** 进入/退出某条待发送的编辑态（编辑期间后端按住自动发送）。 */
+  onEditingQueued: (id: string | null) => void;
+  /** 把一条待发送消息立刻写进 stdin（插话，CLI 会在下一个工具边界并入本轮）。 */
+  onSteerQueued: (id: string) => void;
+  onInterrupt: () => void;
+  footer?: ReactNode;
+}
+
+/**
+ * 权限模式选项由沙箱开关决定（见 lib/permissionModes）。
+ *
+ * 没有「空模式」：空值与 default 等价，单列一项只会让人以为有两种默认。
+ */
+
+/** 内容地址（`sha256:<hex>`）——服务端存的附件 id；本地随机 id 不是这个形状。 */
+function isContentId(id: string): boolean {
+  return /^sha256:[0-9a-f]{64}$/.test(id);
+}
+
+/** 把一份附件折成草稿清单里的那条记录（不含字节）。 */
+function refOf(attachment: PendingAttachment): DraftAttachmentRef {
+  return {
+    id: attachment.id,
+    name: attachment.name,
+    mediaType: attachment.mediaType,
+    size: attachment.size,
+    at: Date.now(),
+  };
+}
+
+/** 输入卡：Enter 发送、Shift+Enter 换行；"/" 唤起命令补全。 */
+export function Composer({
+  disabled,
+  sendBlocked,
+  connHint,
+  starting,
+  commands,
+  busy,
+  queued,
+  placeholder,
+  draftKey,
+  modelOptions,
+  selectedKey,
+  selectedEffort,
+  permissionMode,
+  cwd,
+  onSelectModel,
+  onSelectEffort,
+  onPermissionMode,
+  onSend,
+  onQueue,
+  onDropQueued,
+  onEditQueued,
+  onEditingQueued,
+  onSteerQueued,
+  onInterrupt,
+  footer,
+}: Props) {
+  const t = useT();
+  const locale = useLocale();
+  // 回合进行中 Enter / 发送按钮是排队还是插话（设置 → 通用的「繁忙时的发送行为」）。
+  const busyEnter = useBusyEnter();
+  // 当前模式的显示名：窄屏下触发器只留图标，这个字符串还要给 aria-label 用。
+  const modeLabel = permissionLabel(permissionMode || "default", locale);
+  const [text, setText] = useState("");
+  // 光标是 `@` 补全的唯一输入：token 从光标往前扫，移动光标就要重新判断。
+  const [caret, setCaret] = useState(0);
+  const [files, setFiles] = useState<PendingAttachment[]>([]);
+  // 点附件缩略图看大图（只对图片有意义）。存 id 而不是快照：附件被删/被发出去时
+  // `files` 一变，预览会自己关掉。
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
+  // 待发送的面板里同一时刻只展开一个编辑框（entries 是异步来的，id 对不上就自动收起）。
+  const [editingQueued, setEditingQueued] = useState<{ id: string; text: string; attachments: WireAttachment[] } | null>(
+    null,
+  );
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const editRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  // 添加菜单贴在这张卡上展开：同宽、左右对齐、朝上长（对齐 DSH），不盖住输入框。
+  const cardRef = useRef<HTMLDivElement>(null);
+  // 菜单吃掉的按键（Tab/Enter/Esc）会在 keyup 时带回**旧的** DOM 光标位置：
+  // 刚把 `@REA` 换成 `@README.md `，keyup 再用旧位置同步一次就会把菜单重新弹出来。
+  const skipCaretSync = useRef(false);
+  // 上一次处理过的「引用到对话」请求（seq 单调递增，消费一次即止）。
+  const lastMentionSeq = useRef(0);
+  // 上一次处理过的「聚焦输入框」请求（同上，只去重、不清空）。
+  const lastFocusSeq = useRef(0);
+  const focusRequest = useAppStore((s) => s.focusRequest);
+  const readHostFile = useAppStore((s) => s.readHostFile);
+  const channel = useAppStore((s) => s.info?.channel);
+  // 命令沙箱这一套档位要「依赖真的装上」才出现（见
+  // lib/permissionModes.sandboxModesUsable）：只看依赖的话，缺 bwrap 时菜单会摆出
+  // 「工作区内修改」，而那个会话里命令照样逐条审批。
+  const sandboxAvailable = useAppStore((s) => s.sandbox?.available);
+  const switchPermissionModeAndRestart = useAppStore((s) => s.switchPermissionModeAndRestart);
+  const sandboxUsable = sandboxModesUsable(true, sandboxAvailable);
+  const mentionRequest = useAppStore((s) => s.mentionRequest);
+  const consumeMentionRequest = useAppStore((s) => s.consumeMentionRequest);
+  // 落盘用的是「当前这一格属于哪条对话」：切对话的瞬间 text 还是旧内容，
+  // 必须靠 ref 而不是 state 拼 key，否则会把 A 的草稿写进 B。
+  const draftKeyRef = useRef(draftKey);
+
+  // 重进前端 / 切对话：把输入框换成这条对话自己的草稿。写盘在 updateText 里，
+  // 每次改动立刻落盘（localStorage 同步写，几 KB 的 JSON 可以忽略），
+  // 不用防抖——webview 被系统直接杀掉时防抖会丢掉最后几个字。
+  //
+  // **附件也跟着这条对话走，但分两段加载**：清单（id/名字/类型/大小）在 localStorage
+  // 里，同步读；字节在服务端，异步按 id 取回（见 lib/draftAttachments.ts 与
+  // lib/draftAttachmentStore.ts）。清单里只记内容地址，所以「切回来还在」不需要
+  // 把图塞进 localStorage，也不会把一张截图串到别的对话去——那正是当初用户报的
+  // 「粘贴的图片草稿在切换任意对话时都在输入框」。
+  //
+  // 恢复是**异步**的，所以要防「恢复完之前用户已经切走了」：用序号作废上一轮的结果，
+  // 否则 A 的图会补进 B 的输入框。
+  //
+  // **用户一动手就停**（`restoreSeq` 也由 `persistFiles` 递增）：恢复是逐张 await 的，
+  // 慢网下一张图要几百毫秒。这期间用户已经往新对话里粘了别的东西，恢复完再
+  // `setFiles(restored)` 就会把他的新附件整批覆盖掉。
+  const restoreSeq = useRef(0);
+  // 上传途中就被删掉 / 被发出去的附件 id：它们的上传回调不能再把结果写回草稿清单。
+  const cancelledUploads = useRef(new Set<string>());
+  useEffect(() => {
+    draftKeyRef.current = draftKey;
+    setText(draftKey ? readDraft(draftKey) : "");
+    // 换对话后光标位置来自上一份正文，继续用会在新草稿里命中一个假的 `@` token。
+    setCaret(0);
+    setFileError(null);
+    setPreviewId(null);
+    restoreSeq.current += 1;
+    const seq = restoreSeq.current;
+    const refs = draftKey ? readDraftAttachments(draftKey) : [];
+    // 先清空再按清单填：不清的话上一轮的附件会残留到这一格（见上面的说明）。
+    setFiles([]);
+    if (refs.length === 0) return;
+    void (async () => {
+      const restored: PendingAttachment[] = [];
+      for (const ref of refs) {
+        const attachment = await fetchDraftAttachment(ref);
+        if (restoreSeq.current !== seq) return; // 已经切走 / 用户已经动手了，结果作废
+        if (attachment) restored.push(attachment);
+      }
+      if (restoreSeq.current !== seq) return;
+      setFiles(restored);
+      // 取不回来的（服务端已过期 / 换了设备 / 存储没启用）从清单里剔掉，
+      // 否则每次切回来都要为同一份字节发一次必然 404 的请求。
+      //
+      // 只动「内容地址对不上」的那几条，不整份重写：用户可能刚刚又粘了新的
+      // （它的上传还没回来、清单里暂时没有），整份重写会把那条抹掉。
+      const ok = new Set(restored.map((a) => a.id));
+      const missing = refs.filter((r) => !ok.has(r.id));
+      if (missing.length > 0) {
+        const keep = readDraftAttachments(draftKey).filter((r) => !missing.some((m) => m.id === r.id));
+        writeDraftAttachments(draftKey, keep);
+      }
+    })();
+  }, [draftKey]);
+
+  /** 唯一的改文本入口：写 state + 落盘（空正文会被 drafts 当成删除）。 */
+  const updateText = (next: string) => {
+    setText(next);
+    writeDraft(draftKeyRef.current, next);
+  };
+
+  /**
+   * 附件变更后同步落盘：清单进 localStorage，字节进服务端。
+   *
+   * 两个动作必须配对：只存清单不传字节，刷新之后清单还在但取不回来（每次切回来都是
+   * 一串 404）；只传字节不存清单，字节躺在服务端没人引用，只能等 TTL 过期。
+   *
+   * **清单只写「已经在服务端的那一份」**：`PendingAttachment.id` 是前端随机 id，
+   * 上传成功后才有内容地址。先写随机 id 再替换的话，上传失败就会在清单里留下一条
+   * 永远取不回来的记录（每次切回来都发一次必然 400 的请求）。
+   *
+   * 上传是后台的：`addFiles` 不等它（5MB 的图走局域网也要几百毫秒，用户不该盯着
+   * 转圈）。代价是「粘贴完立刻刷新」仍会丢图——但那一瞬间它本来也没存下来。
+   */
+  const persistFiles = (next: PendingAttachment[], previous: PendingAttachment[], key = draftKeyRef.current) => {
+    setFiles(next);
+    // 用户动手了：作废还没回来的恢复（见上面 `restoreSeq` 的说明），否则慢网下
+    // 一次恢复能把刚粘进去的附件整批覆盖掉。
+    restoreSeq.current += 1;
+    if (!key) return;
+    const kept = new Set(next.map((f) => f.id));
+    // 被移除的附件：释放服务端引用（没有别的草稿引用时后端就地删掉字节）。
+    for (const gone of previous) {
+      if (kept.has(gone.id)) continue;
+      if (isContentId(gone.id)) void releaseDraftAttachment(key, gone.id);
+      // 还在上传中的那条（随机 id）也要记住「别再写回清单」：用户删掉它 / 把它发出去
+      // 之后，上传完成时那个 then 回调不能把它又塞回草稿清单里（发出去的消息不该在
+      // 输入框里留下自己的附件）。
+      else cancelledUploads.current.add(gone.id);
+    }
+    // 清单按**输入框里的顺序**写，但只写已经在服务端的那几条（内容地址）。
+    //
+    // 正在上传的（随机 id）**不能写**：写进去就是一条每次切回来都必然 400 的记录
+    // （上传失败时它会永远留在清单里）。它在上传成功时自己补进来（见下面的 then）。
+    const known = new Set(readDraftAttachments(key).map((r) => r.id));
+    writeDraftAttachments(
+      key,
+      next.filter((f) => isContentId(f.id) && known.has(f.id)).map((f) => refOf(f)),
+    );
+    for (const file of next) {
+      if (isContentId(file.id)) continue; // 已经在服务端了
+      void uploadDraftAttachment(key, file).then((id) => {
+        // 上传期间它被删掉 / 被发出去了：字节留在服务端没人引用（TTL 会清），
+        // 但绝不能补回草稿清单——那会让「已经发出去的附件」重新出现在输入框里。
+        if (!id || cancelledUploads.current.has(file.id)) return;
+        // 内容地址就是真正的 id（内容寻址）：按**输入框里的位置**插回清单，
+        // 而不是一律 append——append 会让刷新后的顺序和发出去时的顺序对不上
+        // （用户选的是「图 A 然后图 B」，恢复出来变成「B 然后 A」）。
+        const current = readDraftAttachments(key);
+        if (current.some((r) => r.id === id)) return;
+        const ref = { ...refOf(file), id };
+        const at = current.findIndex((r) => r.id === file.id);
+        if (at >= 0) current[at] = ref;
+        else {
+          // 还没进过清单：按它在 `files` 里的次序找前一个已落盘的，插在它后面。
+          const order = next.map((f) => f.id);
+          const idx = order.indexOf(file.id);
+          let insertAt = current.length;
+          for (let i = idx - 1; i >= 0; i -= 1) {
+            const prevRef = current.findIndex((r) => r.id === order[i]);
+            if (prevRef >= 0) {
+              insertAt = prevRef + 1;
+              break;
+            }
+          }
+          current.splice(insertAt, 0, ref);
+        }
+        writeDraftAttachments(key, current);
+      });
+    }
+  };
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+  }, [text]);
+
+  useEffect(() => {
+    const el = editRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, [editingQueued?.id]);
+
+  // 正在编辑的那条被发出去 / 被删掉了（队列是异步变的）：收起编辑框，别对着空行发呆。
+  useEffect(() => {
+    if (editingQueued && !queued.some((q) => q.id === editingQueued.id)) {
+      setEditingQueued(null);
+      onEditingQueued(null);
+    }
+  }, [queued, editingQueued, onEditingQueued]);
+
+  // 组件卸载（切对话、关面板）时必须放开按住：否则那条消息永远不会被自动发出去。
+  useEffect(() => () => onEditingQueued(null), [onEditingQueued]);
+
+  // `/` 补全：与 `+ → 指令` 同一份 `commands`，不过滤到前 N 条——菜单本身就是
+  // 「有哪些指令」的答案，截断会让人以为某条指令不存在（而 `+` 菜单里明明有）。
+  const suggestions = useMemo(() => matchCommands(commands, text), [text, commands]);
+
+  // 补全列表和「+ → 指令」共用同一份中文说明，别一个中文一个英文。
+  // `kind` 决定分段（指令 / 技能），两个入口用同一个判据，菜单不会一处一个样。
+  // `label` 是白名单内置指令的中文短名（「压缩」），技能没有——见 `labels.commandLabel`。
+  const suggestionRows = useMemo(
+    () =>
+      suggestions.map((c) => ({
+        name: c.name,
+        argumentHint: c.argumentHint,
+        label: commandLabel(c.name, locale),
+        desc: commandDescription(c.name, c.description, locale),
+        kind: commandKind(c),
+      })),
+    [suggestions, locale],
+  );
+
+  // 高亮行：`↑↓` 移动、`Enter` 插入。按**名字**记而不是下标——敲字会让列表变短，
+  // 下标一挪高亮就落到另一条指令上了；`commandIndex` 每次渲染现对回来。
+  const [commandHighlight, setCommandHighlight] = useState("");
+  const [commandDismissed, setCommandDismissed] = useState("");
+  const commandIndex = suggestionRows.findIndex((c) => c.name === commandHighlight);
+  /**
+   * 候选集合的**内容**签名（名字 + 顺序），不是数组引用。
+   *
+   * `commands` 是上层现算的数组（`ChatPane` 每次渲染都调一次 `visibleCommands`），
+   * 引用每帧都变；按引用做依赖就等于「上层每重渲染一次，高亮重置回第一行」。而
+   * `CommandMenu` 会把高亮行 `scrollIntoView`——于是思维链每来一帧，正翻着的菜单
+   * 就被弹回顶部一次。这里只认集合本身有没有变。
+   */
+  const commandSetKey = useMemo(() => suggestionRows.map((c) => c.name).join("\n"), [suggestionRows]);
+  // 候选集合变了（敲字 / 命令列表刷新）就回到第一行：`↑↓` 之前总得有个起点。
+  // 依赖用签名而不是 `suggestionRows` 的身份，否则 ↑↓ 的成果撑不过下一次重渲染。
+  useEffect(() => {
+    setCommandHighlight(suggestionRows[0]?.name ?? "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [commandSetKey]);
+
+  // Esc 关掉的是「这一串正文」的补全：正文一变（哪怕又敲回一模一样的 `/`）就重新弹。
+  // 与 `@` 菜单的 `dismissed` 同一个道理：它约束的是一次交互，不是一个位置——
+  // 正文离开过这一串就把它清掉，否则「Esc → 敲个字 → 退格删回来」会再也弹不出来。
+  const showSuggestions = suggestionRows.length > 0 && text !== commandDismissed;
+
+  useEffect(() => {
+    if (commandDismissed !== "" && commandDismissed !== text) setCommandDismissed("");
+  }, [text, commandDismissed]);
+
+  /** `/` 菜单开着时仲裁按键；返回 true 表示输入框不该再走自己的默认行为。 */
+  const handleCommandKey = (e: MentionKeyEvent): boolean => {
+    if (!showSuggestions || e.nativeEvent.isComposing) return false;
+    switch (e.key) {
+      case "ArrowDown":
+      case "ArrowUp": {
+        e.preventDefault();
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        const from = commandIndex < 0 ? 0 : commandIndex;
+        const next = (from + step + suggestionRows.length) % suggestionRows.length;
+        setCommandHighlight(suggestionRows[next].name);
+        return true;
+      }
+      case "Escape":
+        e.preventDefault();
+        // 只关菜单，不改正文：用户可能只是想把 `/` 当普通字符接着写完。
+        setCommandDismissed(text);
+        return true;
+      case "Enter": {
+        if (e.shiftKey) return false; // 换行照旧
+        e.preventDefault();
+        const row = suggestionRows[commandIndex < 0 ? 0 : commandIndex];
+        if (row) updateText(`/${row.name} `);
+        return true;
+      }
+      default:
+        // Tab 不拦：这里没有「下钻」，把焦点困在输入框里只会让人切不出去。
+        return false;
+    }
+  };
+
+  const preview = files.find((f) => f.id === previewId && f.kind === "image") ?? null;
+
+  /** 输入框里有没有东西（正文或附件）：决定进行中时主按钮是「发送」还是「中断」。 */
+  const hasDraft = Boolean(text.trim()) || files.length > 0;
+
+  const submit = async (accelerated = false) => {
+    const value = text.trim();
+    // 发送期间用户可能切到别的对话：草稿要清的永远是「发出这条」的对话，
+    // 输入框要不要清则要看它是否还是当前这条（否则会抹掉别人刚恢复的草稿）。
+    const sendKey = draftKeyRef.current;
+    // sendBlocked = 会话还没就绪 / WS 未打开。按钮的 disabled 里本来就有它，
+    // 但 Enter 直接走 submit，不在这里拦一道就会出现「按了没反应还把草稿清了」。
+    if ((!value && files.length === 0) || disabled || sendBlocked) return;
+    const wire = files.map(toWireAttachment);
+    // 投递方式由「繁忙时的发送行为」决定（`lib/busyEnter.resolveBusySubmit`）：
+    // 回合进行中 Enter / 主按钮走偏好那一档、Ctrl/⌘+Enter 走另一档；队列里还压着
+    // 消息时新消息一律排队尾，否则会插到前面那条之前。
+    const mode = resolveBusySubmit(busyEnter, { busy, accelerated, queued: queued.length });
+    if (mode === "queue") {
+      if (!onQueue(value, wire)) return;
+    } else if (!(await onSend(value, wire, mode === "steer" ? { priority: "now" } : undefined))) {
+      return; // 失败：草稿与已读入内存的附件原样保留
+    }
+    // 发送期间草稿的格子可能已经换了：新对话页的第一条消息会让 store 在 `onSend` 里
+    // 新建会话（`POST /api/session` → `moveDraft(ws:<目录>, 新 id)` → `setActive`），
+    // Composer 换键重读草稿时，这份「已经发出去的正文」就被当成草稿搬到了新 id 下，
+    // 输入框于是残留一串和刚发出的一模一样的消息。
+    // 判据要收紧：发送那一格的草稿已经不在了（被 moveDraft 摘走），且新一格的草稿
+    // 逐字等于这次发出的正文——用户在这期间自己新打的字、别的对话自己的草稿都不会命中。
+    const afterKey = draftKeyRef.current;
+    const movedTo =
+      afterKey && afterKey !== sendKey && readDraft(sendKey) === "" && readDraft(afterKey) === text
+        ? afterKey
+        : "";
+    writeDraft(sendKey, "");
+    if (movedTo) writeDraft(movedTo, "");
+    // 附件清单与正文同步清：这条消息已经带着这些附件发出去了，留在清单里会让
+    // 下次打开这条对话时输入框又长出几个「已经发过的附件」。服务端的引用也一并
+    // 释放。
+    //
+    // **键必须是 sendKey**（发送那一刻的对话），不是此刻的 `draftKeyRef`：用户
+    // 可能在等 `onSend` 的时候切走了，按新键释放会去删一个根本没引用过这些字节的
+    // 草稿，真正的引用就留在旧键上没人管（要等 30 天 TTL 才清）。
+    writeDraftAttachments(sendKey, []);
+    if (movedTo) writeDraftAttachments(movedTo, []);
+    if (!afterKey || afterKey === sendKey || movedTo) setText("");
+    setCaret(0);
+    persistFiles([], files, sendKey);
+    setFileError(null);
+    const el = ref.current;
+    if (el) {
+      el.style.height = "auto";
+      // 手机上把软键盘收起来：消息已经交出去了（直接发或进待发送队列），而键盘还占着
+      // 半屏——挡住的正是刚发出去的那条与随后的回复。桌面不 blur：按 Enter 之后
+      // 接着打下一句是常态，收掉焦点就得再点一次输入框才回得来。
+      // 判据是**指针精度**而不是宽度断点：平板横屏够宽，但仍然是触屏、一样是软键盘。
+      if (hasTouchPointer()) el.blur();
+    }
+  };
+
+  /** 点一下待发送消息：就地展开编辑框（位置不变，改完这一轮结束照样按原顺序发）。 */
+  const startEdit = (item: QueuedPrompt) => {
+    setEditingQueued({ id: item.id, text: item.text, attachments: item.attachments });
+    onEditingQueued(item.id);
+  };
+
+  const stopEdit = () => {
+    setEditingQueued(null);
+    onEditingQueued(null);
+  };
+
+  /** 编辑态直接丢弃这一条（等价于清空后保存，但一步到位）。 */
+  const deleteEditing = () => {
+    if (!editingQueued) return;
+    onDropQueued(editingQueued.id);
+    stopEdit();
+  };
+
+  const commitEdit = () => {
+    if (!editingQueued) return;
+    // 正文和附件都清空 = 用户想把这条丢掉，交给 updatePrompt 删。
+    onEditQueued(editingQueued.id, editingQueued.text, editingQueued.attachments);
+    stopEdit();
+  };
+
+  /**
+   * 切换权限模式：危险模式先二次确认。
+   *
+   * 「不询问」「跳过权限」会让命令不经审批直接跑，误点一次就可能已经执行完了，
+   * 所以这里必须拦一道，并在弹窗里说清楚区别。
+   */
+  const changeMode = async (next: string) => {
+    if (next !== permissionMode && isDangerousPermissionMode(next)) {
+      const warn = permissionModeWarning(next, locale);
+      const ok = await askConfirm({
+        title: warn.title,
+        message: warn.message,
+        danger: true,
+        confirmText: t("仍然切换", "Switch anyway"),
+        cancelText: t("保持当前模式", "Keep current"),
+      });
+      if (!ok) return;
+    }
+    // 沙箱那一半是**进程启动参数**，切档只改得了「工具按哪一档判」。不重启的话
+    // 界面写着「仅查看」而进程仍能写（实测），所以动到沙箱时要重开当前这条会话。
+    //
+    // 判据只看**沙箱配置指纹**（`sandboxProfile`），不看档位名：
+    // 「计划 → 完全权限」两者都不带沙箱，发个控制请求就够，不该打断一轮。
+    const needsRestart = sandboxProfile(next) !== sandboxProfile(permissionMode || "default");
+    if (!needsRestart) {
+      onPermissionMode(next);
+      return;
+    }
+    // **当前这条没有存活进程时直接切，不弹窗**：没有进程需要重开，弹出来只是
+    // 问了个不用问的问题。沙箱会按新档位在下一次拉起时生效（档位已落盘）。
+    //
+    // 判据是「**这一条**在不在跑」，不是「有没有任何会话在跑」：重开只动当前这条
+    // （见 store.switchPermissionModeAndRestart），别的对话跑不跑与这次切换无关。
+    const activeId = useAppStore.getState().activeId;
+    const alive = useAppStore.getState().sessions.some((x) => x.id === activeId);
+    if (!alive) {
+      onPermissionMode(next);
+      return;
+    }
+    const ok = await askConfirm({
+      title: t("切换权限模式并重开会话？", "Switch mode and reopen the session?"),
+      message: t(
+        "命令沙箱是进程启动参数，只有重开会话才换得掉。重开会中断这一轮正在进行的工作，之后按新档位重新接上。",
+        "The command sandbox is a process startup setting, so it only changes on reopen. Reopening interrupts the work in progress; the session comes back on the new mode.",
+      ),
+      confirmText: t("切换并重开", "Switch and reopen"),
+      cancelText: t("取消", "Cancel"),
+    });
+    if (!ok) return;
+    void switchPermissionModeAndRestart(next);
+  };
+
+  /** 把一批文件读成附件：文件选择器与粘贴共用同一条类型/单文件/总量校验。 */
+  const addFiles = async (incoming: File[]) => {
+    if (incoming.length === 0) return;
+    setFileError(null);
+    let total = files.reduce((sum, f) => sum + f.size, 0);
+    const next = [...files];
+    for (const file of incoming) {
+      try {
+        const attachment = await readAttachment(file, locale);
+        if (total + attachment.size > MAX_TOTAL_BYTES) {
+          setFileError(t("附件总大小不能超过 10MB", "Attachments cannot exceed 10MB in total"));
+          break;
+        }
+        next.push(attachment);
+        total += attachment.size;
+      } catch (e) {
+        setFileError(e instanceof Error ? e.message : String(e));
+      }
+    }
+    persistFiles(next, files);
+  };
+
+  const pickFiles = async (list: FileList | null) => {
+    if (!list || list.length === 0) return;
+    await addFiles(Array.from(list));
+    if (fileRef.current) fileRef.current.value = "";
+  };
+
+  /**
+   * 桌面截图直接 Ctrl+V：这是最快的一条路，不该逼用户先存盘再挑文件。
+   *
+   * 只接管**带文件**的剪贴板：纯文本粘贴原样交给浏览器（`clipboardFiles` 返回空）。
+   * 图片/PDF/文本的校验与「+ → 本地文件」完全一致（`addFiles` 里的同一套上限）。
+   */
+  const pasteFiles = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = clipboardFiles(event.clipboardData);
+    if (pasted.length === 0) return;
+    event.preventDefault();
+    void addFiles(pasted.map((file) => withPastedName(file)));
+  };
+
+  /** 用一段新正文替换输入框，并把光标放到指定位置（补全插入、飞牛路径回填都走这里）。 */
+  const applyDraft = (next: string, pos: number) => {
+    updateText(next);
+    setCaret(pos);
+    requestAnimationFrame(() => {
+      const el = ref.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  /** 在光标处插入片段（命令、路径引用），并把光标停在片段之后。 */
+  const insertAtCaret = (snippet: string) => {
+    const el = ref.current;
+    // 以 DOM 里的当前值为准而不是闭包里的 text：上面几个流程会先程序化改写正文，
+    // 紧接着（同一轮事件里）再插入时，闭包里的 text 还是旧的，插入点会算错。
+    const current = el ? el.value : text;
+    const start = el?.selectionStart ?? current.length;
+    const end = el?.selectionEnd ?? current.length;
+    updateText(`${current.slice(0, start)}${snippet}${current.slice(end)}`);
+    requestAnimationFrame(() => {
+      const pos = start + snippet.length;
+      el?.focus();
+      el?.setSelectionRange(pos, pos);
+      setCaret(pos);
+    });
+  };
+
+  /**
+   * 「从飞牛选择」：选择器挑完即授权给本应用，返回 NAS 上的绝对路径。
+   *
+   * 图片/PDF 由后端读成附件（只放行这两类，见 /api/fs/host-file）；其余类型
+   * 作为路径引用写进消息，让 claude 自己用 Read 工具去读——不做任意宿主文件读取。
+   *
+   * `mention` 非空表示这次从 `@` 菜单进来：用户敲下的那段 `@查询` 要被选中的路径顶掉，
+   * 否则正文里会留下半截查询串。从「+」菜单进来时仍按旧行为插在光标处。
+   */
+  const pickFromFnos = async (mention?: MentionToken) => {
+    setFileError(null);
+    const picked = await pickFnosFiles({
+      title: t("选择文件", "Choose files"),
+      okText: t("选择", "Choose"),
+    });
+    if (picked.state === "skipped") {
+      setFileError(
+        picked.reason === "bridge"
+          ? t("飞牛宿主连接不可用，请稍后重试，或改用「本地文件/图片」。", "The fnOS host is not responding; retry later or use a local file.")
+          : t("当前不在飞牛宿主中，无法打开飞牛文件选择器；可以用「本地文件/图片」。", "Not running inside fnOS, so the fnOS picker is unavailable; use a local file instead."),
+      );
+      return;
+    }
+    if (picked.state === "denied") {
+      if (picked.reason === "message") setFileError(t(`飞牛文件选择失败：${picked.message}`, `fnOS file pick failed: ${picked.message}`));
+      return;
+    }
+
+    const refs: string[] = [];
+    const next = [...files];
+    let total = files.reduce((sum, f) => sum + f.size, 0);
+    for (const path of picked.paths) {
+      const name = path.split("/").pop() || path;
+      const kind = classifyAttachment(name, "");
+      if (kind !== "image" && kind !== "pdf") {
+        refs.push(path);
+        continue;
+      }
+      try {
+        const host = await readHostFile(path);
+        const attachment = attachmentFromBase64(host, locale);
+        if (total + attachment.size > MAX_TOTAL_BYTES) {
+          setFileError(t("附件总大小不能超过 10MB", "Attachments cannot exceed 10MB in total"));
+          break;
+        }
+        next.push(attachment);
+        total += attachment.size;
+      } catch (e) {
+        setFileError(e instanceof Error ? e.message : String(e));
+      }
+    }
+    persistFiles(next, files);
+    if (mention) {
+      const snippet = refs.map((path) => formatMention(path, "file") ?? path).join("\n");
+      const applied = applyMention(text, mention, snippet === "" ? "" : `${snippet}\n`);
+      applyDraft(applied.text, applied.caret);
+      return;
+    }
+    if (refs.length > 0) insertAtCaret(`${refs.join("\n")}\n`);
+  };
+
+  // 右侧栏「引用到对话」：把 NAS 路径折成相对会话 cwd 的 `@…`，插到光标处。
+  // 输入框没焦点时插到末尾——用户的目光还在右侧栏，没有「当前光标」可言。
+  useEffect(() => {
+    if (!mentionRequest || mentionRequest.seq <= lastMentionSeq.current) return;
+    lastMentionSeq.current = mentionRequest.seq;
+    consumeMentionRequest();
+    const snippet = formatMention(mentionPath(mentionRequest.path, cwd), mentionRequest.kind);
+    if (snippet === undefined) return;
+    const el = ref.current;
+    const focused = el !== null && document.activeElement === el;
+    const start = focused ? (el.selectionStart ?? text.length) : text.length;
+    const end = focused ? (el.selectionEnd ?? start) : text.length;
+    const value = `${snippet} `;
+    applyDraft(`${text.slice(0, start)}${value}${text.slice(end)}`, start + value.length);
+  }, [mentionRequest, cwd, text, consumeMentionRequest]);
+
+  /**
+   * 快捷键「聚焦输入框」（`Mod+Alt+E`）。
+   *
+   * 按 seq 去重、**不清空请求**（见 store 里 `focusRequest` 的说明）：输入框在
+   * 「新对话」页与设置抽屉打开时都还挂着，但对话区被功能区盖住时是 `hidden`，
+   * 那时 focus 会失败——留着请求，下一次切回来还能接上。
+   * 光标放到末尾：这是一种「我要继续打字」的意图，不是回到某个旧位置。
+   */
+  useEffect(() => {
+    if (focusRequest <= 0 || focusRequest === lastFocusSeq.current) return;
+    lastFocusSeq.current = focusRequest;
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    const end = el.value.length;
+    el.setSelectionRange(end, end);
+    setCaret(end);
+  }, [focusRequest]);
+
+  // 不在飞牛宿主里（独立浏览器 / TCP 直连端口）就别摆一个点了必然报错的入口；
+  // 判定与页头「在飞牛打开工作区」共用 lib/fnos 的同一条规则。
+  const fnosPickable = canPickFnos({ channel, inHost: fnosHostAvailable() });
+
+  // `@` 补全：候选与键盘仲裁都在 useMention 里，这里只把它接到输入框上。
+  const mention = useMention({
+    cwd,
+    text,
+    caret,
+    apply: applyDraft,
+    onFnos: (token) => void pickFromFnos(token),
+    fnos: fnosPickable,
+  });
+
+  const addItems: MenuItem[] = [
+    {
+      id: "local",
+      group: t("添加", "Add"),
+      label: t("本地文件/图片", "Local file or image"),
+      hint: "file",
+      icon: <IconFile size={13} />,
+      onSelect: () => fileRef.current?.click(),
+    },
+    // 「从飞牛选择」依赖飞牛宿主桥接；本机是普通浏览器，入口已移除。
+  ];
+
+  // 「+ → 指令」与 `/` 补全同一份候选、同一个分段（`lib/commands` 的 `sortCommands`
+  // + `commandKind`）：指令在前、技能在后，`Menu` 只在 `group` 变化处画一次标题。
+  // 两边顺序不一致的话，同一条指令会在一处排在第一屏、另一处要翻半天。
+  // 行首图标与中文短名两个入口也一致（`CommandMenu` 里是同一套映射）。
+  const commandItems: MenuItem[] = sortCommands(userCommands(commands)).map((c) => {
+    const desc = commandDescription(c.name, c.description, locale);
+    const label = commandLabel(c.name, locale);
+    return {
+      id: `cmd:${c.name}`,
+      group: commandKind(c) === "skill" ? t("技能", "Skills") : t("指令", "Commands"),
+      icon: commandIcon(c.name, commandKind(c)),
+      label: (
+        <span className="flex min-w-0 items-baseline gap-2">
+          {label && <span className="shrink-0 text-ink">{label}</span>}
+          <span className={`shrink-0 font-mono ${label ? "text-muted" : "text-ink"}`}>/{c.name}</span>
+          {desc && <span className="min-w-0 truncate text-[10.5px] text-faint">{desc}</span>}
+        </span>
+      ),
+      hint: c.argumentHint,
+      onSelect: () => insertAtCaret(`/${c.name} `),
+    };
+  });
+
+  /** 待发送的一行（只读态）：点正文进入编辑，右侧删除 / 立即发。 */
+  const queuedRow = (q: QueuedPrompt) => (
+    <li key={q.id} className="flex items-center gap-1.5 rounded-md px-1 py-1 hover:bg-panel-strong/60">
+      <button
+        type="button"
+        onClick={() => startEdit(q)}
+        className="min-w-0 flex-1 text-left"
+        title={t("点一下编辑这条", "Click to edit")}
+      >
+        <span className="chat-text line-clamp-2 block whitespace-pre-wrap [overflow-wrap:anywhere] leading-5 text-ink">
+          {q.text || t("（仅附件）", "(attachments only)")}
+        </span>
+        {q.attachments.length > 0 && (
+          <span className="mt-0.5 flex items-center gap-1 text-[10px] text-faint">
+            <IconFile size={10} />
+            {t(`${q.attachments.length} 个附件`, `${q.attachments.length} attachments`)}
+          </span>
+        )}
+      </button>
+      {/* 两颗图标按钮在手机上各占 36px：原来的 13px 图标 + 2px 内边距只有 17px，
+          手指根本点不中（一行正文也才 20px 高）。桌面有鼠标，留 28px 省空间。
+          顺序是「删除在前、发送在后」：发送是这一行的主操作，钉在行尾固定位置，
+          手指从右边扫过来先碰到的是发送，删除退到它左边，不容易误触。 */}
+      <div className="flex shrink-0 items-center gap-0.5">
+        <button
+          type="button"
+          onClick={() => onDropQueued(q.id)}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-muted hover:bg-danger/10 hover:text-danger md:h-7 md:w-7"
+          aria-label={t("删除这条待发送", "Remove this queued message")}
+          title={t("删除这条", "Delete this")}
+        >
+          <IconTrash size={16} />
+        </button>
+        <button
+          type="button"
+          onClick={() => onSteerQueued(q.id)}
+          disabled={sendBlocked}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-muted hover:text-brand disabled:opacity-40 md:h-7 md:w-7"
+          aria-label={busy ? t("立即插话", "Interject now") : t("发送这条", "Send this now")}
+          title={
+            busy
+              ? t(
+                  "立即插话：写进 stdin，CLI 会在下一个工具边界并入本轮",
+                  "Interject now: written to stdin, merged at the next tool boundary",
+                )
+              : t("发送这条", "Send this now")
+          }
+        >
+          <IconSend size={16} />
+        </button>
+      </div>
+    </li>
+  );
+
+  /** 待发送的一行（编辑态）：Enter 保存、Shift+Enter 换行、Esc 取消；附件可逐个移除。 */
+  const editingRow = (q: QueuedPrompt) => {
+    if (!editingQueued) return null;
+    return (
+      <li key={q.id} className="my-1 rounded-md border border-line-strong bg-canvas/60 px-1.5 py-1">
+        <textarea
+          ref={editRef}
+          rows={1}
+          value={editingQueued.text}
+          aria-label={t("编辑待发送消息", "Edit queued message")}
+          onChange={(e) => setEditingQueued({ ...editingQueued, text: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              stopEdit();
+              return;
+            }
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              commitEdit();
+            }
+          }}
+          className="chat-text w-full resize-none bg-transparent px-1 leading-5 text-ink outline-none"
+        />
+        {editingQueued.attachments.length > 0 && (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {editingQueued.attachments.map((a, i) => (
+              <span
+                key={`${a.name}-${i}`}
+                className="flex max-w-full items-center gap-1 rounded border border-line bg-canvas/60 px-1.5 py-0.5 text-[10px] text-muted"
+              >
+                <IconFile size={10} />
+                <span className="max-w-[9rem] truncate">{a.name}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditingQueued({
+                      ...editingQueued,
+                      attachments: editingQueued.attachments.filter((_, j) => j !== i),
+                    })
+                  }
+                  className="rounded text-faint hover:text-danger"
+                  aria-label={t(`移除附件 ${a.name}`, `Remove attachment ${a.name}`)}
+                >
+                  <IconClose size={10} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <div className="mt-1 flex items-center gap-1.5">
+          <Button size="sm" variant="primary" onClick={commitEdit}>
+            {t("保存", "Save")}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={stopEdit}>
+            {t("取消", "Cancel")}
+          </Button>
+          {/* 编辑态里也要能删：清空正文再保存也是一种删法，但那要两步，这里给一步的入口。 */}
+          <button
+            type="button"
+            onClick={deleteEditing}
+            className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-[10px] px-2.5 py-1.5 text-[11.5px] font-medium text-danger hover:bg-danger/10"
+            aria-label={t("删除这条待发送", "Remove this queued message")}
+            title={t("删除这条", "Delete this")}
+          >
+            <IconTrash size={12} />
+            {t("删除", "Delete")}
+          </button>
+          <span className="ml-auto text-[10px] text-faint">{t("Enter 保存 · Esc 取消", "Enter saves · Esc cancels")}</span>
+        </div>
+      </li>
+    );
+  };
+
+  const hint = starting
+    ? t("正在启动 Crush…", "Starting Crush…")
+    : sendBlocked
+      ? // 调用方给了说法就用它（目录未授权既不是断线、也不会自己重连）。
+        (connHint ?? t("这条对话暂时发不出去", "This conversation cannot send right now"))
+      : disabled
+        ? (placeholder ?? t("连接未就绪", "Connection not ready"))
+        : t("输入消息，/ 命令，@ 文件", "Message, / commands, @ files");
+
+  return (
+    // 宽度必须跟会话正文区（MessageList 的滚动容器）完全一致。
+    // 以前这里是裸 `w-full`，输入框铺满整页，而正文被 820/1000/1120 夹在中间，
+    // 左右边缘对不齐。这里只负责「最大宽度 + 居中」，左右留白由 ChatPane 的
+    // 父容器统一给（px-4 md:px-6，与 MessageList 内层的 padding 数值相同），
+    // 否则两层 padding 叠加又会错位。改这里必须同步看 MessageList 与 ChatPane。
+    <div className="mx-auto w-full min-w-0 max-w-[820px] xl:max-w-[1000px] 2xl:max-w-[1120px]">
+      {mention.open && (
+        <MentionMenu
+          rows={mention.rows}
+          crumbs={mention.crumbs}
+          highlight={mention.highlight}
+          loading={mention.loading}
+          error={mention.error}
+          onHover={mention.hover}
+          onPick={mention.pick}
+          onDrill={mention.drill}
+          onCrumb={mention.jumpTo}
+        />
+      )}
+      {showSuggestions && (
+        <CommandMenu
+          rows={suggestionRows}
+          highlight={commandHighlight}
+          onHover={setCommandHighlight}
+          onPick={(name) => {
+            updateText(`/${name} `);
+            ref.current?.focus();
+          }}
+        />
+      )}
+
+      <div ref={cardRef} className="composer-card px-3 pb-2.5 pt-2">
+        {/* 待发送：回合进行中提交的消息。放在输入框上方；点正文就地改，右侧箭头立刻发。 */}
+        {queued.length > 0 && (
+          <div className="mb-2 rounded-lg border border-line bg-panel/40">
+            <div className="flex items-center gap-1.5 px-2 pt-1.5 text-[10px] text-faint">
+              <IconClock size={11} className="shrink-0" />
+              <span className="min-w-0 truncate">
+                {t(`待发送 ${queued.length} 条`, `${queued.length} queued`)}
+                {" · "}
+                {busy
+                  ? t("本轮结束后自动发送", "sent when this turn ends")
+                  : t("空闲中，点右侧箭头逐条发送", "idle — the arrow sends it now")}
+              </span>
+            </div>
+            <ul className="px-1 pb-1 pt-0.5">
+              {queued.map((q) => (editingQueued?.id === q.id ? editingRow(q) : queuedRow(q)))}
+            </ul>
+          </div>
+        )}
+        {files.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {files.map((f) => (
+              <div key={f.id} className="flex max-w-full items-center gap-1.5 rounded-lg border border-line bg-panel/60 px-1.5 py-1">
+                {f.kind === "image" ? (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewId(f.id)}
+                    className="shrink-0 cursor-zoom-in rounded"
+                    aria-label={t(`预览 ${f.name}`, `Preview ${f.name}`)}
+                    title={t("点开看大图", "Open a larger view")}
+                  >
+                    <img src={attachmentDataUrl(f)} alt="" className="h-7 w-7 rounded object-cover" />
+                  </button>
+                ) : (
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-canvas text-muted">
+                    <IconFile size={15} />
+                  </span>
+                )}
+                <span className="min-w-0">
+                  <span className="block max-w-[10rem] truncate text-[10.5px] text-ink">{f.name}</span>
+                  <span className="block text-[9px] text-faint">{formatBytes(f.size)}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    persistFiles(
+                      files.filter((x) => x.id !== f.id),
+                      files,
+                    );
+                    setFileError(null);
+                  }}
+                  className="rounded p-0.5 text-faint hover:text-danger"
+                  aria-label={t(`移除 ${f.name}`, `Remove ${f.name}`)}
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        {fileError && <p className="mb-1.5 text-[10.5px] text-danger">{fileError}</p>}
+        <input
+          ref={fileRef}
+          type="file"
+          multiple
+          hidden
+          accept={ATTACHMENT_ACCEPT}
+          disabled={disabled}
+          onChange={(e) => void pickFiles(e.target.files)}
+        />
+        <textarea
+          ref={ref}
+          rows={1}
+          value={text}
+          disabled={disabled}
+          onChange={(e) => {
+            updateText(e.target.value);
+            setCaret(e.target.selectionStart ?? e.target.value.length);
+          }}
+          onPaste={pasteFiles}
+          // 光标决定 `@` token 的范围：点一下、按方向键都要重新判断（不然菜单会
+          // 停留在上一个位置的候选上）。onSelect 覆盖选中变化，这两个覆盖光标。
+          onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+          onClick={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+          onKeyUp={(e) => {
+            if (skipCaretSync.current) {
+              skipCaretSync.current = false;
+              return;
+            }
+            setCaret(e.currentTarget.selectionStart ?? 0);
+          }}
+          onKeyDown={(e) => {
+            // `@` 菜单开着时先由它仲裁：↑↓ 选候选、Tab 进目录、Enter 引用、Esc 关闭。
+            // 两者的 token 语法互斥（`@` 后允许有正文，`/` 只在整条正文是 `/名字` 时才成立），
+            // 但顺序仍要固定，免得两边都认领同一次 Esc。
+            if (mention.handleKey(e)) {
+              skipCaretSync.current = true;
+              return;
+            }
+            if (handleCommandKey(e)) {
+              skipCaretSync.current = true;
+              return;
+            }
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              // 主手势（Enter / 发送按钮）与 Ctrl/⌘+Enter 各用一档发送行为
+              // （设置 → 通用「繁忙时的发送行为」；空闲时两者都是「现在就发」，只有
+              // 队列里压着暂停的消息时主手势排在队尾，免得插到前面那条之前）。
+              void submit(e.ctrlKey || e.metaKey);
+            }
+          }}
+          placeholder={hint}
+          aria-label={t("消息输入框", "Message input")}
+          className="composer-textarea chat-text w-full bg-transparent px-1 leading-6 text-ink outline-none placeholder:text-faint disabled:cursor-not-allowed"
+        />
+
+        {/* 工具条是容器查询的容器：权限模式按钮按**这一行的宽度**折叠文本（不是视口），
+            侧栏拖宽 / 分屏 / 手机上都跟着实际可用空间走。 */}
+        <div className="@container mt-1.5 flex items-center gap-1 sm:gap-1.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              const anchor = e.currentTarget;
+              setMenuAnchor((prev) => (prev ? null : anchor));
+            }}
+            disabled={disabled}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-muted hover:bg-panel-strong hover:text-ink disabled:opacity-40"
+            aria-label={t("添加", "Add")}
+            aria-haspopup="menu"
+            aria-expanded={menuAnchor !== null}
+            title={t("添加文件、图片或指令", "Add files, images or commands")}
+          >
+            <IconPlus size={17} />
+          </button>
+          <Menu
+            open={menuAnchor !== null}
+            anchor={menuAnchor}
+            attachTo={cardRef.current}
+            items={[...addItems, ...commandItems]}
+            onClose={() => setMenuAnchor(null)}
+          />
+
+          <span className="shrink-0" title={t("权限模式", "Permission mode")}>
+            {/* 窄屏只留档位图标 + 箭头（对齐 DSH）：中文「接受编辑」这类文本会把
+                模型名挤成省略号。图标本身跟着当前档位换（`permissionModeIcon`），
+                文本折掉之后它是「现在是哪一档」唯一的可见线索；文本隐藏时靠
+                aria-label 带上当前模式。 */}
+            <Select
+              variant="ghost"
+              ariaLabel={`${t("权限模式", "Permission mode")} ${modeLabel}`}
+              labelClassName="@max-[460px]:hidden"
+              value={permissionMode || "default"}
+              onChange={(next) => void changeMode(next)}
+              disabled={disabled}
+              leading={permissionModeIcon(permissionMode || "default", 13)}
+              options={permissionModeOptionsFor(permissionMode || "default", sandboxUsable).map((m) => ({
+                value: m,
+                label: permissionLabel(m, locale),
+                // 输入框工具条这份菜单**不带说明行**（对齐 DSH 的权限菜单）：它每一轮
+                // 都会打开一次，两行一个选项会把四个档位撑成一屏；差别靠图标 + 名字说，
+                // 完整说明留在「设置 → CLI」那一份里。
+                icon: permissionModeIcon(m),
+                danger: isDangerousPermissionMode(m),
+              }))}
+              menuWidth={200}
+            />
+          </span>
+
+          <span className="min-w-0 flex-1" title={t("模型与推理等级", "Model and reasoning level")}>
+            <ModelMenu
+              options={modelOptions}
+              selectedKey={selectedKey}
+              selectedEffort={selectedEffort}
+              disabled={disabled}
+              onSelectModel={onSelectModel}
+              onSelectEffort={onSelectEffort}
+            />
+          </span>
+
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {/* 回合进行中：草稿一有内容，主按钮就从「中断」换成「发送」——手机键盘上的回车
+                是换行，没有这个按钮就没法插话；中断退成左边的小圆钮，输入框里打着字也照样
+                能停。主按钮投递成排队还是插话跟 Enter 一致（设置 → 通用），文案与悬停说明
+                都跟着那一档走。 */}
+            {busy && (
+              <button
+                type="button"
+                onClick={onInterrupt}
+                disabled={sendBlocked}
+                className={`send-button is-stop disabled:opacity-40 ${hasDraft ? "is-compact" : ""}`}
+                aria-label={t("中断本轮", "Stop this turn")}
+                title={t("中断本轮（已经完成的工作会保留）", "Stop this turn (finished work is kept)")}
+              >
+                <IconStop size={hasDraft ? 12 : 15} />
+              </button>
+            )}
+            {(!busy || hasDraft) && (
+              <button
+                type="button"
+                onClick={() => void submit()}
+                disabled={disabled || sendBlocked || !hasDraft}
+                className="send-button"
+                aria-label={
+                  busy
+                    ? busyEnter === "steer"
+                      ? t("发送并插话", "Send and steer")
+                      : t("发送并排队", "Send, queued for this turn")
+                    : t("发送", "Send")
+                }
+                title={
+                  busy
+                    ? busyEnter === "steer"
+                      ? t(
+                          "发送：立刻插话，本轮在下一个工具边界接住（Ctrl/⌘+Enter 排队）",
+                          "Send: interjects now, merged at the next tool boundary (Ctrl/⌘+Enter queues)",
+                        )
+                      : t(
+                          "发送：本轮结束后自动发出（Ctrl/⌘+Enter 立即插话）",
+                          "Send: delivered when this turn ends (Ctrl/⌘+Enter interjects now)",
+                        )
+                    : t("发送（Enter）", "Send (Enter)")
+                }
+              >
+                <IconSend size={17} />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {footer && <div className="mt-1.5 flex items-center justify-between gap-3 px-1 text-[10px] text-faint">{footer}</div>}
+
+      {/* 附件预览：内联图片没有工作区路径，所以不挂「在右侧栏打开」。key 按附件复位缩放。 */}
+      {preview && (
+        <ImageLightbox
+          key={preview.id}
+          src={attachmentDataUrl(preview)}
+          alt={preview.name}
+          onClose={() => setPreviewId(null)}
+        />
+      )}
+    </div>
+  );
+}

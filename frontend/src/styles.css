@@ -1,0 +1,1044 @@
+@import "tailwindcss";
+
+/* dark: 工具类跟随 data-theme，而不是只跟系统媒体查询——用户可以在设置里强制浅色/深色。 */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* 设计令牌对齐官方 DSH：中性底、细分隔线、陶土色强调、大圆角输入卡。 */
+@theme inline {
+  --color-canvas: var(--c-canvas);
+  --color-panel: var(--c-panel);
+  --color-panel-strong: var(--c-panel-strong);
+  --color-ink: var(--c-ink);
+  --color-ink-2: var(--c-ink-2);
+  --color-muted: var(--c-muted);
+  --color-faint: var(--c-faint);
+  --color-line: var(--c-line);
+  --color-line-strong: var(--c-line-strong);
+  --color-brand: var(--c-brand);
+  --color-brand-hover: var(--c-brand-hover);
+  --color-brand-soft: var(--c-brand-soft);
+  --color-bubble: var(--c-bubble);
+  --color-danger: var(--c-danger);
+  --color-warn: var(--c-warn);
+  --color-ok: var(--c-ok);
+  /* 代码块：正文与工具卡片共用一套底色，浅色是浅灰、深色是近黑。 */
+  --color-code: var(--c-code);
+  --color-code-banner: var(--c-code-banner);
+  --color-code-ink: var(--c-code-ink);
+  /* 命令行（工具卡片的 Bash 命令 / 后台命令预览）：终端式绿字。
+     浅色白底绿字、深色黑底绿字，两档各自指定，不靠透明度叠出来。 */
+  --color-cmd: var(--c-cmd);
+  --color-cmd-ink: var(--c-cmd-ink);
+  --color-cmd-dim: var(--c-cmd-dim);
+  /* Git 提交图的泳道配色：5 档（`lib/gitGraph.LANE_COLORS`）。深色下另给一套提亮的，
+     不靠透明度叠——一条线穿在另一条线上面时，半透明会让交叉点看起来是第三种颜色。 */
+  --color-lane-0: var(--c-lane-0);
+  --color-lane-1: var(--c-lane-1);
+  --color-lane-2: var(--c-lane-2);
+  --color-lane-3: var(--c-lane-3);
+  --color-lane-4: var(--c-lane-4);
+  --radius-panel: var(--r-panel);
+  --radius-card: var(--r-card);
+  --shadow-soft: var(--sh-soft);
+}
+
+:root {
+  /* 浅色配色对齐 crush-web 的 white-light（它自己的 :root 默认主题，取自
+     Crush TUI 调色板）：米白画布 #faf5ef、侧栏 #f0e9dc、正文纯黑 #000000。
+     这里只换色值，不引入 data-theme 切换也不加第二套样式——体积与改前一致。
+     品牌色（陶土）与语义色（danger/warn/ok）保持不变：它们是本项目的识别色，
+     white-light 只定义了背景/字色/对比度这一层。 */
+  color-scheme: light;
+  --c-canvas: #faf5ef;
+  --c-panel: #f0e9dc;
+  --c-panel-strong: #e6ddcc;
+  --c-ink: #000000;
+  --c-ink-2: #333333;
+  --c-muted: #555555;
+  --c-faint: #bbbbbb;
+  --c-line: #bbbbbb;
+  --c-line-strong: #999999;
+  --c-brand: #d97757;
+  --c-brand-hover: #c96645;
+  --c-brand-soft: #fdf1ec;
+  --c-bubble: #f0e9dc;
+  --c-danger: #990000;
+  --c-warn: #999900;
+  --c-ok: #008800;
+  --c-scroll: #d0c8b8;
+  --c-scroll-hover: #a8a094;
+  /* 代码块沿用 white-light 的 code-bg（#f0e9dc）——比画布深一档的暖灰，不是黑板；
+     代码字同为纯黑。 */
+  --c-code: #f0e9dc;
+  --c-code-banner: #e6ddcc;
+  --c-code-ink: #000000;
+  /* 命令行：**绿字**（对齐 dsh 的终端语义——命令是在 shell 里跑的东西，绿字让人
+     一眼认出「这行可以拿去执行」）。浅色下用深绿（#1a7f37 系），在浅灰底上对比度
+     约 5:1，够 WCAG AA；`--c-cmd-dim` 给 `$` 提示符这类陪伴元素，比正文绿淡一档、
+     但不至于看不见。
+     **底色不跟着变绿**：直接引用代码块那块浅灰（`--c-code`）。绿底 + 绿字看起来
+     像另一套主题混进来（用户原话是「太诡异了」），而浅灰本来就是这个应用里
+     「一段等宽文本」的既有语言——命令区与正文代码块的区别应该是**字色**，
+     不是又换一层底色。引用同一个变量而不是抄一份色值：两处灰必须永远一致，
+     抄一份的话改代码块底色时命令区会悄悄留在旧值上。 */
+  --c-cmd: var(--c-code);
+  --c-cmd-ink: #1a7f37;
+  --c-cmd-dim: #4a9c62;
+  /* 提交图的 5 条泳道：第一档就是强调色（当前分支常常落在第一条线上），
+     其余四档取彼此拉得开的色相，保证相邻两条线不糊成一团。 */
+  --c-lane-0: #d97757;
+  --c-lane-1: #2f7ec2;
+  --c-lane-2: #2f9e44;
+  --c-lane-3: #8b5cf6;
+  --c-lane-4: #c99a06;
+  /* 语法着色（shiki 的 css-variables 主题，见 `lib/highlight.ts`）。
+     浅色取的是「在白底上读得清、又不会跳出来抢正文」的饱和度一档：
+     关键字品红、字符串绿、函数紫、常量蓝、注释灰。 */
+  --shiki-foreground: var(--c-code-ink);
+  --shiki-background: var(--c-code);
+  --shiki-token-constant: #1c7ed6;
+  --shiki-token-string: #2f9e44;
+  --shiki-token-comment: #868e96;
+  --shiki-token-keyword: #d6336c;
+  --shiki-token-parameter: #e8590c;
+  --shiki-token-function: #6741d9;
+  --shiki-token-string-expression: #2b8a3e;
+  --shiki-token-punctuation: #495057;
+  --shiki-token-link: #1971c2;
+  --r-panel: 20px;
+  --r-card: 14px;
+  --sh-soft: 0 1px 2px rgba(16, 24, 40, 0.04), 0 10px 28px rgba(16, 24, 40, 0.07);
+  --chat-font-size: 15px;
+  --chat-line-height: 1.75;
+  --code-font-size: 12.5px;
+}
+
+/* data-theme 由前端按「主题偏好 + 系统外观」解析后写到 <html>。 */
+/* 深色配色对齐 crush-web 的 pantera 主题（`themes.css` 里 `html[data-theme="pantera"]`）：
+   bg #201f26 / side #2d2c36 / hover·border #3a3943 / fg #ecebf0 ·
+   muted #858392 · faint #605f6b / accent #6b50ff · accent-2 #ff60ff /
+   danger #ff577d · ok #00ffb2 · warn #f5ef34。
+   与浅色同理：只换色值，不引入主题切换、不加第二套样式，体积不变。
+   注意 pantera 的侧栏比画布**亮**（#2d2c36 浮在 #201f26 上），与旧的「侧栏更暗」相反，
+   这是该主题的层次感来源：侧栏/卡片抬起，主画布下沉。 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --c-canvas: #201f26;
+  --c-panel: #2d2c36;
+  --c-panel-strong: #3a3943;
+  --c-ink: #ecebf0;
+  --c-ink-2: #c9c7d4;
+  --c-muted: #858392;
+  --c-faint: #605f6b;
+  --c-line: #3a3943;
+  --c-line-strong: #4a4956;
+  --c-brand: #6b50ff;
+  --c-brand-hover: #7d65ff;
+  --c-brand-soft: #2b2740;
+  --c-bubble: #2d2c36;
+  --c-danger: #ff577d;
+  --c-warn: #f5ef34;
+  --c-ok: #00ffb2;
+  --c-scroll: #3a3943;
+  --c-scroll-hover: #4a4956;
+  /* 代码块取 pantera 的 code-bg（#2d2c36），与侧栏同色；banner 用 hover 档。 */
+  --c-code: #2d2c36;
+  --c-code-banner: #3a3943;
+  --c-code-ink: #ecebf0;
+  /* 命令行：pantera 没有终端语义，沿用「黑底绿字」但把绿换成它的 ok 色（#00ffb2）。
+     底色比画布再沉一档（#1b1a21），免得整块命令区和画布糊在一起。 */
+  --c-cmd: #1b1a21;
+  --c-cmd-ink: #00ffb2;
+  --c-cmd-dim: #0fa87e;
+  /* 深色泳道取 pantera 的强调色族（accent / link / ok / accent-2 / warn）。 */
+  --c-lane-0: #6b50ff;
+  --c-lane-1: #00a4ff;
+  --c-lane-2: #00ffb2;
+  --c-lane-3: #ff60ff;
+  --c-lane-4: #f5ef34;
+  /* 语法着色同一套色相：关键字品红、字符串绿、常量蓝；函数用提亮一档的紫
+     （#6b50ff 本身压在 #2d2c36 上对比度只有 3:1 左右，读代码不够）。 */
+  --shiki-foreground: var(--c-code-ink);
+  --shiki-background: var(--c-code);
+  --shiki-token-constant: #00a4ff;
+  --shiki-token-string: #00ffb2;
+  --shiki-token-comment: #858392;
+  --shiki-token-keyword: #ff60ff;
+  --shiki-token-parameter: #f5ef34;
+  --shiki-token-function: #9d8aff;
+  --shiki-token-string-expression: #7dffcb;
+  --shiki-token-punctuation: #c9c7d4;
+  --shiki-token-link: #00a4ff;
+  --sh-soft: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--c-canvas);
+  color: var(--c-ink);
+  font-family:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overscroll-behavior: none;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--c-brand) 24%, transparent);
+}
+
+code,
+pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+/* 移动端 16px 起，避免 iOS 聚焦输入框时自动放大页面。 */
+@media (pointer: coarse) {
+  textarea,
+  input,
+  select {
+    font-size: 16px;
+  }
+}
+
+/* 滚动条：默认细、悬停加深；聊天区与侧栏共用。
+ *
+ * **`contain` 只对「真正会在纵轴上滚」的容器成立**。给它一个只开 `overflow-x` 的
+ * 元素（Git 面板的仓库 chip 行曾经就是 `dsh-scroll` + `overflow-x-auto`），后果是
+ * 滚轮落在它上面时纵向无处可去、`contain` 又把链到父级的滚动关掉了——**鼠标停在
+ * 那一行上就滚不动整个面板**。这类容器应改用 `overscroll-x-contain`，或者干脆不带
+ * `dsh-scroll`。
+ * 这条规则本身不能改成 x：侧栏 / 代码块 / 消息区那些是纵向滚动容器，要的正是
+ * 「滚到底之后不要把整页带走」。 */
+.dsh-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-scroll) transparent;
+  overscroll-behavior: contain;
+}
+
+/* 对话消息滚动区（`MessageList` 的 scroller）。
+ *
+ * **`overflow-anchor: none` 不能省**：浏览器自带的 scroll anchoring 会在内容变化时
+ * 悄悄改写 `scrollTop`（它想「保持你正在看的那一行不动」），而我们的贴底跟随也在写
+ * 同一个值——两个写者抢一个位置，流式内容每帧长高时就是抖动。DSH 的
+ * `ChatView.module.css` 也是这么做的（并且折叠动画期间还会动态收掉）。
+ *
+ * 只加在这个滚动区上，不加到 `.dsh-scroll`：代码块 / 侧栏那些是纯内容滚动容器，
+ * 它们**正是需要**浏览器锚定来保位的。 */
+.dsh-chat-scroll {
+  overflow-anchor: none;
+}
+
+.dsh-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.dsh-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dsh-scroll::-webkit-scrollbar-thumb {
+  background: var(--c-scroll);
+  border-radius: 999px;
+}
+
+.dsh-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--c-scroll-hover);
+}
+
+/* 代码块里的滚动条。
+ *
+ * 两件事都不能省：
+ * 1. **必须自己画一遍**（哪怕只想「细一点」）。浏览器默认的滚动条在 overlay 模式下
+ *    直接压在内容上——命令横向滚动时那条滑块横穿文字，截图复现过；自定义过
+ *    `::-webkit-scrollbar` 的滚动条才会退回「占位」的经典形态，文字不会被盖。
+ * 2. **颜色跟着主题令牌走**。以前这里固定成半透明白，因为底色写死了 #0f1115；
+ *    代码块改成跟随主题之后（浅色是浅灰底），固定白色滑块在浅色下等于看不见。
+ *    现在与 `.dsh-scroll` 用同一组 `--c-scroll`：两种主题各自有一份对应的灰。
+ *
+ * **`overscroll-behavior` 只写 x，绝不写简写**：简写会把 y 也设成 `contain`。
+ * 这类容器开的只有 `overflow-x`，而按 CSS 规则 `overflow-x: auto` 会把另一轴的
+ * `visible` 算成 `auto`——它**不限高**，所以纵轴上永远没有可滚余量，滚轮本该沿
+ * 滚动链交给对话区。简写再把「链到父级」关掉之后，滚轮落在这一块上就既不走横向、
+ * 也不交给对话：**鼠标停住就再也滚不动**（实测 Chromium：简写时外层 `scrollTop`
+ * 恒为 0，只写 x 时正常上卷）。
+ *
+ * **纵轴一律放行给浏览器**：代码块既可能很宽、又可能很高（常常占大半屏），读者在
+ * 长对话里翻页靠的就是滚轮。所以这里**没有**任何「纵向滚轮换算成横向」的 JS——
+ * 那种换算必须 `preventDefault`，纵向滚动会跟着一起消失。横向留给触控板横滑、
+ * Shift+滚轮与那条滚动条，浏览器本来就认。 */
+.code-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-scroll) transparent;
+  overscroll-behavior-x: contain;
+}
+
+.code-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.code-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.code-scroll::-webkit-scrollbar-thumb {
+  background: var(--c-scroll);
+  border-radius: 999px;
+}
+
+.code-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--c-scroll-hover);
+}
+
+/* 命令区里的滚动条。
+ *
+ * **浅色下就是原来那组灰**（`--c-scroll`）：命令区的底色在浅色下已经回到浅灰
+ * （见 `--c-cmd`），跟着绿字走的绿滑块在那块底上格外扎眼（用户原话「太诡异了」）。
+ *
+ * **深色下单独一档**：命令区底色是纯黑（容器背景），而 `--c-scroll` 那组灰在
+ * 近黑底上亮度太低、只剩一条影子（截图确认过）。用 `--c-cmd-ink` 掺透明度——
+ * 黑底上是浅绿滑块，看得见但不抢戏。
+ *
+ * 判据是**容器的明暗**而不是「命令区」这三个字：命令区之所以在深色下要单独一档，
+ * 完全因为它自己的底色（`--c-cmd`）比代码块更深。
+ *
+ * `overscroll-behavior-x` 只写 x 的理由与 `.code-scroll` 完全相同：简写会把 y 也关掉，
+ * 而命令块常常占大半屏，鼠标停在上面滚不动对话是硬伤。纵轴一律放行给浏览器，
+ * 没有任何「纵向换算成横向」的 JS（见上面那条注释）。 */
+.cmd-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-scroll) transparent;
+  overscroll-behavior-x: contain;
+}
+
+.cmd-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.cmd-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cmd-scroll::-webkit-scrollbar-thumb {
+  background: var(--c-scroll);
+  border-radius: 999px;
+}
+
+.cmd-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--c-scroll-hover);
+}
+
+:root[data-theme="dark"] .cmd-scroll {
+  scrollbar-color: color-mix(in srgb, var(--c-cmd-ink) 32%, transparent) transparent;
+}
+
+:root[data-theme="dark"] .cmd-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--c-cmd-ink) 32%, transparent);
+}
+
+:root[data-theme="dark"] .cmd-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--c-cmd-ink) 50%, transparent);
+}
+
+/* 命令行正文的语法着色基础色。
+ *
+ * 命令区里的 shiki 分词（`common/CommandSource`）会把行首命令名标成
+ * `--shiki-token-function`、选项标成 `--shiki-token-string`——`curl` 因此单独有色，
+ * 这正是 dsh 那边「curl 高亮」的来源（它的 `TerminalBlock` 命令行只是纯文本，
+ * 真正上色的是同一个包的 shiki 高亮）。
+ *
+ * 这里只改**基础色**（`--shiki-foreground`）：普通正文、空格、标点都跟着它走，
+ * 于是整行是绿的；命令名 / 字符串 / 注释仍是调色板里的各自色相。不改这些色相——
+ * 全部染绿就退化成「整行一个颜色」，`curl` 也就看不出来了。
+ *
+ * **必须挂在 `.bg-cmd` 上而不是 `.cmd-scroll` 上**：后台命令预览那个 `pre` 没有
+ * `cmd-scroll`（它限高、纵向滚，用的是原生滚动条），但同样是命令区。 */
+.bg-cmd {
+  --shiki-foreground: var(--c-cmd-ink);
+  --shiki-background: var(--c-cmd);
+}
+
+/* 移动端安全区：对话框下方必须给 Home Indicator 留出空间。
+ *
+ * 顶部那一份要先看 `--ccweb-safe-top`：飞牛 App 的 Android WebView（Android 15 起
+ * 系统强制 edge-to-edge）会把**状态栏高度**报成 `env(safe-area-inset-top)`，而宿主
+ * 原生标题栏已经占住了那一块，再让一次就是页头上方凭空多出一条空白（实测 115px，
+ * 见 `lib/fnos.collapseTopInset`）。判定只有那一处，这里只负责读结果：那一档把它
+ * 写成 0px，其余通道仍由 `env()` 自己回答。
+ *
+ * 定义放在 `@layer` 外面：自定义属性不参与层叠优先级，放进去只是让读者以为它会被
+ * utilities 覆盖。 */
+:root {
+  --ccweb-safe-top: env(safe-area-inset-top, 0px);
+}
+
+:root[data-fnos-top-inset="none"] {
+  --ccweb-safe-top: 0px;
+}
+
+@layer components {
+  .safe-bottom {
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+  }
+
+  .safe-top {
+    padding-top: var(--ccweb-safe-top);
+  }
+}
+
+@supports not (padding: env(safe-area-inset-bottom)) {
+  .safe-bottom {
+    padding-bottom: 12px;
+  }
+}
+
+/* 输入卡：大圆角 + 细线 + 柔和阴影，聚焦时线色变蓝。 */
+.composer-card {
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--r-panel);
+  background: var(--c-canvas);
+  box-shadow: var(--sh-soft);
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--c-brand) 55%, var(--c-line-strong));
+  box-shadow:
+    var(--sh-soft),
+    0 0 0 3px color-mix(in srgb, var(--c-brand) 12%, transparent);
+}
+
+.composer-textarea {
+  field-sizing: content;
+  max-height: 168px;
+  min-height: 26px;
+  resize: none;
+  font-size: var(--chat-font-size);
+}
+
+.composer-textarea::placeholder {
+  color: var(--c-faint);
+}
+
+/* iOS 对 <16px 的输入框会在聚焦时放大页面。 */
+@media (pointer: coarse) {
+  .composer-textarea {
+    font-size: max(16px, var(--chat-font-size));
+    /* 触屏上 26px 的行高会让输入区太薄，手指点不准；桌面端保持原样。 */
+    min-height: 44px;
+  }
+}
+
+/* 发送按钮：DSH 的圆形箭头。 */
+.send-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--c-brand);
+  color: #fff;
+  transition:
+    background 120ms ease,
+    opacity 120ms ease,
+    transform 120ms ease;
+}
+
+/* `@media (hover: hover)` 不能省（规则见 `.side-row:hover`）：触摸屏点一下之后
+   `:hover` 会一直挂着，而这条的优先级 `(0,3,0)` 压过 `.send-button.is-stop`
+   `(0,2,0)`——按过「停止」之后那颗按钮会停在陶土色（品牌色）上，整整一轮都
+   看不出它现在是停止键。 */
+@media (hover: hover) {
+  .send-button:hover:not(:disabled) {
+    background: var(--c-brand-hover);
+  }
+}
+
+.send-button:disabled {
+  opacity: 0.38;
+}
+
+.send-button.is-stop {
+  background: var(--c-ink);
+  color: var(--c-canvas);
+}
+
+/* 窄一圈的变体：回合进行中且有草稿时，中断要让位给「发送（排队）」，
+   两个 34px 圆钮并排会把模型菜单挤没，所以中断缩成 28px 的次要按钮。 */
+.send-button.is-compact {
+  width: 28px;
+  height: 28px;
+  opacity: 0.85;
+}
+
+/* 侧栏工作区/会话行。放进 components 层，页面上的 items-start 等工具类才能覆盖。 */
+@layer components {
+  .side-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    border-radius: 10px;
+    padding: 6px 8px;
+    text-align: left;
+    transition: background 100ms ease;
+    /* **行里的文字一律不可选中**：这些行全是导航项（工作区 / 会话 / 功能区 / 历史
+       记录 / 目录选择），没有一处需要拖选文字，而移动端长按它们时浏览器会先按
+       「选中这段文字」处理——iOS 在按下约 500ms 后把整行文字涂蓝并弹出「拷贝 /
+       查询 / 共享」，那时手指一动是拖选而不是滚动，工作区的长按拖动排序也永远
+       轮不到。重命名要用标题时走弹窗里的输入框（那里照常能选）。
+       `-webkit-user-select` 不能省：老 iOS Safari 只认带前缀的那个。
+       `-webkit-touch-callout` 挡的是长按链接/图片弹出的系统菜单：这里目前没有
+       链接，但行里以后再放一个（比如附件预览）就会冒出来。 */
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* **只在真有悬停能力的设备上生效**（对齐 DSH）：触摸屏点一下之后 `:hover`
+     会一直挂在那一行上，背景停在「悬停」态，直到点别处才消——看起来像选中了。
+     Tailwind 的 `hover:` 变体在 v4 里默认已经包了 `@media (hover: hover)`，
+     这条自定义规则要自己补。 */
+  @media (hover: hover) {
+    .side-row:hover {
+      background: color-mix(in srgb, var(--c-ink) 5%, transparent);
+    }
+  }
+
+  .side-row[data-active="true"] {
+    background: color-mix(in srgb, var(--c-ink) 7%, transparent);
+  }
+
+  /* 手动排序的吸附提示线（对齐 DSH）：2px 强调色横线 + 左端一颗圆点，
+     画在被拖到的行的上沿或下沿，明确「松手会插到这里」。 */
+  .side-drop-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--c-brand);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--c-brand) 22%, transparent),
+      0 0 6px color-mix(in srgb, var(--c-brand) 55%, transparent);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .side-drop-line::before {
+    content: "";
+    position: absolute;
+    left: -1px;
+    top: 50%;
+    width: 7px;
+    height: 7px;
+    border-radius: 9999px;
+    background: inherit;
+    transform: translateY(-50%);
+  }
+
+  .side-drop-line-before {
+    top: -1px;
+  }
+
+  .side-drop-line-after {
+    bottom: -1px;
+  }
+
+  /* 会话行的标题：长过一格时，悬停这一行滚到尾部再停下（对齐 DSH 的 title marquee）。
+     分叉的编号、被截掉的问题后半句都在尾部，光靠 `truncate` 永远看不见。
+
+     **滚动本身不在这里**：由 `lib/titleMarquee` 的 `startTitleScroll` 用 rAF 逐帧推进
+     （`scroll-behavior: smooth` 的时长由浏览器定，实测几百毫秒就甩到底，看不清），
+     `text-overflow: clip` 也用内联样式改——`truncate` 的 `ellipsis` 在 Tailwind 的
+     utilities 层，比这里的 components 层靠后，写在这里会被它盖掉。
+
+     这里只留一条：`.side-title-scroll` 要能滚，靠的是 `truncate` 给的
+     `overflow: hidden` 与 `white-space: nowrap`，不需要额外声明。
+     保留这个类名是为了给 JS 一个稳定的选择器。 */
+  .side-title-scroll {
+    /* 滚动位置只在悬停期间由 JS 改；这里不做任何动画。 */
+    scrollbar-width: none;
+  }
+
+  .side-title-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* 路径从**开头**省略：右对齐的 RTL 容器把溢出的左侧剪掉，`text-overflow`
+     的省略号就落在开头；内层 span 固定 LTR，免得斜杠与中文在 bidi 里被重排
+     （纯 RTL 容器下 `…/a/b` 会渲染成 `b/a/…` 甚至让末尾探出一截）。 */
+  .path-start-ellipsis {
+    direction: rtl;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .path-start-ellipsis > span {
+    direction: ltr;
+    unicode-bidi: embed;
+  }
+
+  /* 有轮次刻度时把原生滚动条藏起来，避免和刻度叠在一起。 */
+  .dsh-scroll-none {
+    scrollbar-width: none;
+  }
+  .dsh-scroll-none::-webkit-scrollbar {
+    display: none;
+  }
+  /* 同上，但只在桌面生效：刻度在手机上不渲染，那边要留着原生滚动条。 */
+  @media (min-width: 768px) {
+    .dsh-scroll-none-md {
+      scrollbar-width: none;
+    }
+    .dsh-scroll-none-md::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
+  .chat-text {
+    font-size: var(--chat-font-size);
+    line-height: var(--chat-line-height);
+  }
+
+  .chat-code {
+    font-size: var(--code-font-size);
+  }
+
+  /* 流式摘要（`Collapsible` 的 `summaryTail`）：单行 nowrap，溢出纯靠 CSS 处理。
+     **不写 scrollLeft、不读 scrollWidth** —— 那是每次流式增量一次强制同步布局，
+     会把触摸滚动的帧挤掉（见 `Collapsible` 里 `SummaryTail` 的注释）。
+     与 DSH 的 `ReasoningRow.module.css` 同一套：
+
+       - 非流式：末尾省略号，表示「这里还有」；
+       - 流式（`data-streaming`）：`clip` + 右侧渐隐——末尾一直在变，省略号会跟着跳。
+
+     渐隐的宽度给 48px（DSH 同值）：够看出「还在继续」，又不吃掉多少正文。 */
+  .summary-tail {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .summary-tail[data-streaming] {
+    text-overflow: clip;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent 100%);
+  }
+}
+
+/* 消息进入时轻微上浮，避免流式内容闪跳。 */
+/* 对话状态标记（对齐 DSH 的 StateDot）：进行中是一圈匀速旋转的进度环，
+   需要审批 / 任务完成 / 未运行分别是强调色、绿色、灰色圆点。
+   圆点用 currentColor 画在 ::after 里，尺寸由行内 width/height 决定。 */
+.state-dot {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  color: var(--c-faint);
+}
+
+.state-dot::after {
+  content: "";
+  position: absolute;
+  inset: 20%;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.state-dot-approval,
+.state-dot-brand {
+  color: var(--c-brand);
+}
+
+.state-dot-done {
+  color: var(--c-ok);
+}
+
+.state-dot-fail {
+  color: var(--c-danger);
+}
+
+.state-dot-spinner {
+  flex: none;
+  color: var(--c-muted);
+}
+
+.state-dot-spin {
+  transform-origin: center;
+  animation: state-dot-spin 1.5s linear infinite;
+}
+
+.state-dot-track,
+.state-dot-arc {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.state-dot-track {
+  opacity: 0.25;
+}
+
+.state-dot-arc {
+  stroke-dasharray: 12 150;
+  animation: state-dot-dash 1.5s ease-in-out infinite;
+}
+
+@keyframes state-dot-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes state-dot-dash {
+  0% {
+    stroke-dasharray: 12 150;
+    stroke-dashoffset: 0;
+  }
+  50% {
+    stroke-dasharray: 24 150;
+    stroke-dashoffset: -6;
+  }
+  to {
+    stroke-dasharray: 12 150;
+    stroke-dashoffset: 0;
+  }
+}
+
+/* 尊重系统的「减少动态效果」：环停在一个固定弧长上，不再是转圈。 */
+@media (prefers-reduced-motion: reduce) {
+  .state-dot-spin,
+  .state-dot-arc {
+    animation: none;
+  }
+  .state-dot-arc {
+    stroke-dasharray: 18 150;
+    stroke-dashoffset: -3;
+  }
+}
+
+/* 计时行的「翻书」动画（`common/BookLoader`）。
+   一页从右页掀起来、绕过书脊、**落到左页上**，然后静止到下一轮——5.2s 一个周期里
+   只有前 1.14s 在动，之后 3 秒完全不动。
+   **不要改成一到点在动**：那和呼吸灯没有区别（前端规范第 11 条对循环动画的用意），
+   「时不时翻一页」才是这个动画要表达的东西。
+
+   `transform-box: view-box` 不能省：默认的 `fill-box` 会让 `transform-origin` 按元素
+   自身的包围盒算，书脊（x=12）于是落在一个变化的位置上，页会绕着左页外缘甩。
+
+   **必须翻到 `scaleX(-1)`**：右页绕 x=12 镜像之后与左页逐像素重合（两个 path 本来就是
+   互为镜像画的），所以 42% 那一帧是「这一页落到左边去了」。只翻到 0（页立在书脊上）
+   就淡出，读起来是书永远停在同一页、翻的动作永远做不完（改过一版就是这样）。
+
+   **缓动烘进关键帧、动画本身用 linear**：这个动作本质是绕书脊转半圈（x 投影 = cos θ），
+   角度按 ease-in-out 走。若给每个关键帧段各配一次 cubic-bezier，中段会一顿一顿地
+   减速再加速（12 段看得很明显）。所以 θ 直接按 (1-cos πu)/2 采样，x 取它的余弦，
+   抬手高度与压扁取正弦——一次算好，段与段之间就是直线插值。
+   **抬手 / 压扁必须跟着 sin θ 走**：立成一条边那一刻（θ=90°）最高、最扁，落地时归零，
+   否则页会「平移」而不是「翻」。
+
+   翻**全程不淡出**：落地那一刻它与底下的左页完全重合，之后（42%→44%）才把不透明度
+   收到 0，那 0.1 秒里外轮廓没有任何位移，看不出消失。中途就淡出的话，页会在书脊附近
+   白白变淡一次，像闪了一下。
+
+   **但填充要单独收**：翻动页带一层 0.12 的淡填充（右半程「一张纸」的体积感就靠它），
+   而底下那两片是纯描边。不把填充在落地前收到 0，页平贴到左页上时会在左页内部多出
+   一块比周围深的淡色，0.1 秒后再消失——外轮廓明明没动，画面却闪了一下。从立成一条边
+   那一刻（此时填充本就看不见）开始收，落地正好归零，此时它与左页逐像素等同。 */
+.book-loader {
+  flex: none;
+}
+
+.book-loader-page {
+  transform-box: view-box;
+  transform-origin: 12px 11.2px;
+  animation: book-loader-flip 5.2s linear infinite;
+}
+
+@keyframes book-loader-flip {
+  0%,
+  20% {
+    transform: translateY(0) scaleX(1) scaleY(1);
+    opacity: 1;
+    fill-opacity: 0.12;
+  }
+  22% {
+    transform: translateY(-0.08px) scaleX(0.998) scaleY(0.987);
+    opacity: 1;
+  }
+  24% {
+    transform: translateY(-0.3px) scaleX(0.969) scaleY(0.951);
+    opacity: 1;
+  }
+  26% {
+    transform: translateY(-0.62px) scaleX(0.857) scaleY(0.897);
+    opacity: 1;
+  }
+  28% {
+    transform: translateY(-0.95px) scaleX(0.609) scaleY(0.841);
+    opacity: 1;
+  }
+  /* 立成一条边，正对观察者：横向为 0、抬得最高、压得最扁。此后填充开始收。 */
+  30% {
+    transform: translateY(-1.17px) scaleX(0.22) scaleY(0.805);
+    opacity: 1;
+    fill-opacity: 0.12;
+  }
+  32% {
+    transform: translateY(-1.17px) scaleX(-0.22) scaleY(0.805);
+    opacity: 1;
+    fill-opacity: 0.09;
+  }
+  34% {
+    transform: translateY(-0.95px) scaleX(-0.609) scaleY(0.841);
+    opacity: 1;
+    fill-opacity: 0.06;
+  }
+  36% {
+    transform: translateY(-0.62px) scaleX(-0.857) scaleY(0.897);
+    opacity: 1;
+    fill-opacity: 0.03;
+  }
+  38% {
+    transform: translateY(-0.3px) scaleX(-0.969) scaleY(0.951);
+    opacity: 1;
+    fill-opacity: 0.005;
+  }
+  40% {
+    transform: translateY(-0.08px) scaleX(-0.998) scaleY(0.987);
+    opacity: 1;
+    fill-opacity: 0;
+  }
+  /* 平贴在左页上——与底下那片逐像素重合，这一帧的淡出看不见。 */
+  42% {
+    transform: translateY(0) scaleX(-1) scaleY(1);
+    opacity: 1;
+    fill-opacity: 0;
+  }
+  44%,
+  100% {
+    transform: translateY(0) scaleX(-1) scaleY(1);
+    opacity: 0;
+    fill-opacity: 0;
+  }
+}
+
+/* 减少动态效果时留在「摊开的书」那一帧：图形本身仍有信息（进行中），只是不翻。
+   翻动页藏掉而不是留半透明——它与右页完全重合，压一档不透明度只会让右页突然变粗。 */
+@media (prefers-reduced-motion: reduce) {
+  .book-loader-page {
+    animation: none;
+    opacity: 0;
+  }
+}
+
+/* 首屏加载态末尾的三颗点（`common/LoadingDots`）。
+   三颗点依次亮起，用来把「正在连接服务」与「卡住了」分开——那句提示在慢网络 /
+   冷启动时能挂好几秒，静止的省略号读起来就是界面死了。
+
+   **步进，不做渐变**（`steps(1, end)`）：渐亮渐暗的三颗点连起来是一颗在喘气的灯，
+   与规范第 11 条禁止的呼吸灯是同一个形态；步进才像「在一个个打点」。
+   每颗点错开 200ms，1.2s 一轮，中间有 0.6s 全暗——所以它是「打点」而不是常亮闪烁。
+
+   **暗态只压不透明度、不撤掉节点**：撤掉的话文字会跟着点左右挪，居中的加载页上
+   表现是整行在抖。 */
+.loading-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 2px;
+  vertical-align: middle;
+}
+
+.loading-dots > span {
+  border-radius: 9999px;
+  background: currentColor;
+  animation: loading-dot-step 1.2s steps(1, end) infinite;
+}
+
+.loading-dots > span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.loading-dots > span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes loading-dot-step {
+  0%,
+  16% {
+    opacity: 1;
+  }
+  17%,
+  100% {
+    opacity: 0.2;
+  }
+}
+
+/* 减动效时停成静态的「…」：三颗点都满不透明。
+   停在「一颗都不亮」等于让那句话失去标点，比动起来更糟。 */
+@media (prefers-reduced-motion: reduce) {
+  .loading-dots > span {
+    animation: none;
+    opacity: 1;
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+
+.animate-rise {
+  animation: rise-in 160ms ease-out;
+}
+
+/* 新对话页背景的人像点阵（`components/chat/HeroDotsBackdrop`）。
+   点阵本身是静态数据（一张立绘转出来的，见 `lib/heroDots.ts`），
+   `color` 决定点的颜色。它压在标题与输入框**下面**，所以浓度必须压到
+   「看得出是一个人形、读不清每个点」的程度——`opacity: 0.34` 是这条线：
+   再高一行，横穿人像的标题就开始糊。
+
+   **整幅的进出场走 `opacity` + `transition`，不用 keyframes**：节奏由
+   `HERO_DOTS_LIFE`（JS 里唯一一份）经 CSS 变量传进来，渐出结束后组件直接
+   从 DOM 移除。keyframes 得把「延迟 / 渐入 / 停留 / 渐出」四段都写死在
+   百分比里，改时长就要连同百分比一起改，两边必然对不上。
+   点的出现**不再逐点错峰**：整幅一起淡入已经够，逐点延迟会让渐出时
+   尾巴上留一层「迟迟不肯消失」的点。 */
+.hero-dots {
+  color: var(--c-brand);
+  opacity: 0;
+  transition: opacity var(--hero-fade-in, 1200ms) ease-out;
+}
+
+.hero-dots[data-phase="shown"] {
+  opacity: 0.34;
+}
+
+/* 渐出比渐入快一档：退场要利落，慢慢变淡会让人盯着等它消失。 */
+.hero-dots[data-phase="leaving"] {
+  opacity: 0;
+  transition-duration: var(--hero-fade-out, 1400ms);
+  transition-timing-function: ease-in;
+}
+
+/* 深色底上同一个 alpha 读起来更重（浅底是「加了点墨」，深底是「点亮了灯」），
+   所以暗色主题单独压一档。用同一个色相、只改浓度，不做第二套配色。 */
+:root[data-theme="dark"] .hero-dots[data-phase="shown"] {
+  opacity: 0.26;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 减动效时不播过渡：延迟之后直接出现，随后直接消失。 */
+  .hero-dots {
+    transition: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rise {
+    animation: none;
+  }
+  * {
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 内置终端：xterm 的容器由 FitAddon 计算行数列数，必须有确定的宽高。
+   留一点内边距，避免文字贴边；滚动条沿用全局细样式。 */
+.ccweb-term .xterm {
+  height: 100%;
+  padding: 6px 8px;
+}
+
+.ccweb-term .xterm-viewport {
+  background: transparent !important;
+  scrollbar-width: thin;
+}
+
+/* 键盘焦点必须看得见。
+   多数交互元素带了 Tailwind 的 outline-none（默认聚焦环在浅色底上不好看），
+   但那是给鼠标用的：只用 Tab 的人会完全丢失位置。这里用 :focus-visible 兜底——
+   鼠标点击不触发，键盘导航一定出现。这条规则无 layer，优先于 utilities，
+   所以不用逐个去改那些 outline-none 的类名。 */
+:where(
+  a[href],
+  button,
+  input,
+  select,
+  textarea,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="option"],
+  [role="menuitem"],
+  [tabindex]:not([tabindex="-1"])
+):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--c-brand) 88%, transparent);
+  outline-offset: 2px;
+}
+
+/* 已经靠边框变色表达聚焦的输入卡，不要再叠一层外框。 */
+.composer-textarea:focus-visible {
+  outline: none;
+}
+
+/* 「悬停才露出的行内操作」必须用 `:has(:focus-visible)`，不能用 `:focus-within`。
+   侧栏工作区行点一下是「展开/收起」，焦点会留在这个 <button> 上；用 :focus-within
+   的话，鼠标早就移开了、那一行却永远停在悬停态（图标一直画成箭头、操作按钮一直露着），
+   要随便点别处才恢复——实测截图复现过。`:has(:focus-visible)` 只认键盘导航，
+   鼠标点击不触发，所以 Tab 仍然能到达并展开操作组。
+   Tailwind 里对应 `group-has-focus-visible:<util>`（`group-has-focus-visible/session:` 带名字），
+   见 Sidebar / GitPanel / FilesPanel 的行。 */
+
+/* docx-preview 的 wrapper 默认铺一层灰底 + 30/40px 内边距（模拟 Word 页面外区域）。
+   右侧栏里那一圈会变成两条灰带，上下各压一块；页面本身（.docx）仍是白纸 + 阴影，
+   观感不受影响，所以只把 wrapper 抹平。 */
+.docx-preview-host .docx-wrapper {
+  background: transparent;
+  padding: 0;
+}
+
+/* ignoreWidth 只跳过「按文档页宽写死 width」，不会给 section 一个宽度；
+   wrapper 是 flex + align-items:center，于是页面按 max-content 撑开、超出的部分被
+   容器裁掉（右侧栏里表现为正文右边缺一截）。让页面吃满容器宽度即可。 */
+.docx-preview-host .docx-wrapper > section.docx {
+  width: 100%;
+}
