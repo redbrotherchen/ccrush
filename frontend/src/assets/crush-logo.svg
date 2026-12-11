@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 290 50" width="290" height="50" role="img" aria-label="Crush">
+  <title>Crush</title>
+  <!--
+    Crush 字标（像素画）。形状取自 crush-web 模板（src/crush-web/internal/templates/partials/sidebar.html
+    的内联 SVG），viewBox 0 0 290 50、shape-rendering="crispEdges"、单 path。
+    渐变 stop 写死 pantera 主题的 logo-from/logo-to（#ff60ff → #6b50ff）：
+    本文件作为独立 SVG 被 img/favicon 引用时拿不到宿主页的 CSS 变量，只能写死。
+    界面内嵌的同一份字标在 components/common/Icons.tsx 的 BrandMark 里。
+  -->
+  <defs>
+    <linearGradient id="crush-logo-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff60ff"/>
+      <stop offset="1" stop-color="#6b50ff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#crush-logo-grad)" shape-rendering="crispEdges" d="M0 10h10v10h-10zM10 0h10v10h-10zM20 0h10v10h-10zM30 0h10v10h-10zM40 0h10v10h-10zM60 0h10v10h-10zM60 10h10v10h-10zM70 0h10v10h-10zM80 0h10v10h-10zM90 0h10v10h-10zM100 10h10v10h-10zM120 0h10v10h-10zM120 10h10v10h-10zM160 0h10v10h-10zM160 10h10v10h-10zM180 10h10v10h-10zM190 0h10v10h-10zM200 0h10v10h-10zM210 0h10v10h-10zM220 0h10v10h-10zM240 0h10v10h-10zM240 10h10v10h-10zM280 0h10v10h-10zM280 10h10v10h-10zM0 20h10v10h-10zM0 30h10v10h-10zM60 20h10v10h-10zM60 30h10v10h-10zM70 20h10v10h-10zM80 20h10v10h-10zM90 20h10v10h-10zM100 30h10v10h-10zM120 20h10v10h-10zM120 30h10v10h-10zM160 20h10v10h-10zM160 30h10v10h-10zM180 20h10v10h-10zM190 20h10v10h-10zM200 20h10v10h-10zM210 20h10v10h-10zM220 20h10v10h-10zM220 30h10v10h-10zM240 20h10v10h-10zM240 30h10v10h-10zM250 20h10v10h-10zM260 20h10v10h-10zM270 20h10v10h-10zM280 20h10v10h-10zM280 30h10v10h-10zM10 40h10v10h-10zM20 40h10v10h-10zM30 40h10v10h-10zM40 40h10v10h-10zM60 40h10v10h-10zM100 40h10v10h-10zM130 40h10v10h-10zM140 40h10v10h-10zM150 40h10v10h-10zM180 40h10v10h-10zM190 40h10v10h-10zM200 40h10v10h-10zM210 40h10v10h-10zM240 40h10v10h-10zM280 40h10v10h-10z"/>
+</svg>

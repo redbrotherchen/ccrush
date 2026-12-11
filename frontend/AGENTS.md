@@ -78,7 +78,10 @@ src/
   lib/commands.ts      输入框 `/` 指令补全：查询串判定 + 前缀优先排序 + 指令/技能分段（纯函数）
   lib/heroDots.ts      新对话页背景人像点阵：base64 位图 → 圆点（覆盖率 8 档，纯函数）
   lib/heroDots.data.ts 点阵数据（**生成物**，由 scripts/README.md 的步骤从一张立绘转出）
-  assets/claude-code.svg 品牌图标：左侧栏 / 鉴权页品牌标记 + 浏览器标签页图标（index.html 的 favicon）
+  assets/crush-logo.svg      品牌字标（横向像素画，取自 crush-web 模板）：供 <img> 引用等场景
+  assets/crush-logo-mark.svg 品牌方形标记：浏览器标签页图标（index.html 的 favicon）
+  ——界面内嵌的品牌标记走 components/common/Icons.tsx 的 BrandMark（同一份字形，
+     渐变 #ff60ff→#6b50ff）；这两份 SVG 的渐变 stop 只能写死，独立引用时拿不到 CSS 变量
   store/useAppStore.ts zustand 全局状态（只做状态搬运）
   store/liveState.ts   按会话存的过程态：沉默计时 / 「CLI 在本地干活」（压缩中、hook）。
                        **不进 zustand state**——每条流式帧都会写它，进了 state 就是每条帧

@@ -7,10 +7,10 @@
     <meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <!-- 标签页图标复用左侧栏的品牌 logo（同一份 SVG）：不另存一份 favicon，
-         避免两处图标各自漂移。构建后落到 assets/claude-code-<hash>.svg，
-         由后端 rewriteBase 按运行期 baseurl 改写 href。 -->
-    <link rel="icon" type="image/svg+xml" href="./src/assets/claude-code.svg" />
+    <!-- 标签页图标：紧凑方形标记（crush-logo-mark.svg），不是横向字标——
+         字标比例 290:50，缩到 16px 高度只剩约 2.8px，标签页里什么都看不清。
+         构建后落到 assets/crush-logo-mark-<hash>.svg，由后端按运行期 baseurl 改写 href。 -->
+    <link rel="icon" type="image/svg+xml" href="./src/assets/crush-logo-mark.svg" />
     <title>Crush</title>
     <script>
       // 样式加载前先定主题/字号，避免深色模式闪白。设置页同步后会再次覆盖。

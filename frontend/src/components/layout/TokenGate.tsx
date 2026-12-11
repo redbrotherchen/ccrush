@@ -67,8 +67,8 @@ export function TokenGate({ onSaved, stale = false }: { onSaved: () => void; sta
 
       <div className="relative w-full max-w-[380px]">
         <div className="mb-5 flex flex-col items-center gap-3 text-center">
-          {/* 与左侧栏共用同一个品牌图标（claude-code.svg），不再套色块：
-              logo 本身就是陶土色，叠在 brand 底上会糊成一块。 */}
+          {/* 与左侧栏共用同一个品牌字标（Icons.tsx 的 BrandMark，形状同 assets/crush-logo.svg），
+              不再套色块：logo 本身就是渐变色，叠在 brand 底上会糊成一块。 */}
           <BrandMark size={42} />
           <h1 className="text-[17px] font-semibold tracking-tight text-ink">
             {t("访问受密码保护", "Password protected")}

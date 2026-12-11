@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Crush">
+  <title>Crush</title>
+  <!--
+    紧凑方形标记（favicon 用）：crush 字标首字母 "C" 的像素字，
+    放在 pantera 渐变圆角底板上。
+    为什么不用整幅横向字标当 favicon：字标比例 290:50，缩到标签页的 16px 高度只剩约 2.8px，
+    实际看不清任何东西；这个 1:1 的标记在 16px 下仍然是可辨的方块 + C。
+  -->
+  <defs>
+    <linearGradient id="crush-mark-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff60ff"/>
+      <stop offset="1" stop-color="#6b50ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#crush-mark-grad)"/>
+  <path fill="#ffffff" shape-rendering="crispEdges" d="M20 12h32v8h-32zM12 12h8v40h-8zM20 44h32v8h-32z"/>
+</svg>
