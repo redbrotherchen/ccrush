@@ -35,7 +35,6 @@ import {
   type UsageSnapshot,
 } from "../lib/usage";
 import { localWorkFrom } from "../lib/localWork";
-import { capacityRestartNeeded, effortApply } from "../lib/providerForm";
 import { authorizeFnosDir, openFnosFileManager } from "../lib/fnos";
 import { draftKeyFor, dropDraft, moveDraft } from "../lib/drafts";
 import { dropDraftAttachments, moveDraftAttachments } from "../lib/draftAttachments";
@@ -1066,30 +1065,6 @@ function token(): string {
   }
 }
 
-/** 把 `AppState` 折成 `lib/providerForm.capacityRestartNeeded` 的入参。
- *
- *  判定逻辑本身在 lib 里（与 `ChatPane` 共用同一份，两边答案必须一致）；这里只负责
- *  从 store 里取出「这条会话此刻的状态与进程报的模型」。**旧值取 `sess`（进程报的）
- *  而不是 `conversations.json` 的记录**：记录可能已经被这次操作写过，拿它当旧值等于
- * 新旧相同、永远判不出要重启。 */
-function capacityRestartNeededFor(
-  s: AppState,
-  id: string,
-  sess: SessionInfo,
-  provider: string,
-  model: string,
-): boolean {
-  return capacityRestartNeeded({
-    settings: s.settings,
-    state: s.states[id],
-    sessionState: sess.state,
-    fromProvider: sess.provider ?? "",
-    fromModel: sess.model ?? "",
-    toProvider: provider,
-    toModel: model,
-  });
-}
-
 /** 打开系统通道（幂等）。系统通道只收应用级事件（claude 更新、对话列表变化），事件交给 applyEvent 统一处理。 */
 function openSystemChannel(): void {
   if (systemClient) return;
@@ -1988,18 +1963,17 @@ export const useAppStore = create<AppState>()((set, get) => ({
         set((s) => ({
           sessions: s.sessions.map((x) => (x.id === id ? { ...x, provider, model } : x)),
         }));
-        // 空壳同样要判容量：它可能已经起了进程（新建后还没发消息但进程在跑），
-        // 那时换到容量不同的模型，热切换只会换模型名、窗口仍是旧的。
-        if (capacityRestartNeededFor(get(), id, sess, provider, model)) {
-          await get().restartSession(id);
-          return;
-        }
+        // 容量（context window / max output）随 WS model 命令自动应用：SetModel
+        // 重载后 agent 用新模型的全套配置，不需重启进程。
         await get().applyEffortChange(id, effort ?? "");
         return;
       }
-      // 提供商不同（含「会话创建时还没选模型」这种 provider 为空的情况）：
-      // 重开同一 id。空对话没有记录，后端按更新后的全局设置起。
-      await get().restartSession(id);
+      // 提供商不同：ccrush 的 SetModel 带 provider（由 model 名反推），重载 agent
+      // 即生效，不需要重启进程。发 WS model 命令热切换。
+      clients.get(id)?.send({ kind: "model", model });
+      await get().refreshSessions();
+      set((s) => ({ sessions: s.sessions.map((x) => (x.id === id ? { ...x, provider, model } : x)) }));
+      await get().applyEffortChange(id, effort ?? "");
       return;
     }
 
@@ -2041,15 +2015,15 @@ export const useAppStore = create<AppState>()((set, get) => ({
       // 上下文窗口 / 最大输出是进程启动参数（`CLAUDE_CODE_MAX_*_TOKENS`），热切换
       // 只换了模型名：CLI 仍按旧模型的窗口压缩、`modelUsage.contextWindow` 也照旧
       // 报旧值。与档位同理，只能按同一 id 重开——界面在调用前已二次确认。
-      if (capacityRestartNeededFor(get(), id, curSess, provider, model)) {
-        await get().restartSession(id);
-        return;
-      }
+      // 容量随 model 命令自动应用，不需单独重启。
       await get().applyEffortChange(id, nextEffort);
       return;
     }
-    // 跨提供商：按同一 id 重开，后端从记录里读到新的选择。
-    await get().restartSession(id);
+    // 跨提供商：发 WS model 命令（SetModel 带 provider，重载 agent 立即生效）。
+    clients.get(id)?.send({ kind: "model", model });
+    await get().refreshSessions();
+    set((s) => ({ sessions: s.sessions.map((x) => (x.id === id ? { ...x, provider, model } : x)) }));
+    await get().applyEffortChange(id, nextEffort);
   },
 
   applyProxy: (url, npmMirror) =>
@@ -3317,12 +3291,12 @@ export const useAppStore = create<AppState>()((set, get) => ({
   // **不延迟到「这一轮结束」**：档位是全局设置，而延迟重开是逐会话的状态——两者
   // 一叠加，别的对话也会挂上一条「将在重开会话后生效」的提示（曾经就是这个症状）。
   // 是否打断正在进行的一轮由界面在调用前二次确认（ChatPane 的 onSelectEffort）。
+  // ccrush 没有独立的 effort 控制命令：推理档位随模型的 spec 生效，这里只把
+  // 用户的选择记进会话记录（供显示 / 下次恢复），不再走 restartSession——那套
+  // DELETE+POST 在 crush 下不会真正应用任何模型/档位。
   applyEffortChange: async (id, effort) => {
-    const sess = get().sessions.find((s) => s.id === id);
-    if (!sess) return;
-    const state = get().states[id] ?? sess.state;
-    if (effortApply(state, sess.effort, effort) === "none") return;
-    await get().restartSession(id);
+    if (!get().sessions.find((s) => s.id === id)) return;
+    set((s) => ({ sessions: s.sessions.map((x) => (x.id === id ? { ...x, effort } : x)) }));
   },
 
   restartSession: async (id, mode) => {

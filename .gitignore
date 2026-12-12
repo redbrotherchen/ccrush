@@ -22,3 +22,4 @@ dist/
 # 本地临时补丁二进制与前端依赖软链
 .local-ccrush-patched
 frontend/node_modules
+.local-ccrush-patched-head

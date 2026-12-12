@@ -444,6 +444,9 @@ func (a *app) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/im/start", g(a.handleIMControl))
 	mux.HandleFunc("/api/im/stop", g(a.handleIMControl))
 	mux.HandleFunc("/api/im/reload", g(a.handleIMControl))
+	// 微信扫码绑定（ilink 扫码登录）：申请二维码 + 长轮询状态。走鉴权，因为是本机用户操作。
+	mux.HandleFunc("/api/im/weixin/qr/start", g(a.handleWeixinQRStart))
+	mux.HandleFunc("/api/im/weixin/qr/poll", g(a.handleWeixinQRPoll))
 	// 回调入口**不能**套 g()：IM 平台推过来的请求只带自己的签名（HMAC 头、
 	// 或者微信/飞书的加密体），不可能带我们的 Bearer token。套上鉴权就等于
 	// 把入站全部 401 掉——实测就是这样，签名算对了也进不来。

@@ -490,7 +490,7 @@ describe("ChatPane 跨提供商切模型", () => {
     await waitFor(() => expect(askConfirm).toHaveBeenCalled());
     const options = vi.mocked(askConfirm).mock.calls[0][0];
     expect(String(options.message)).toContain("正在进行的一轮会被中断");
-    expect(options.confirmText).toBe("重启并切换");
+    expect(options.confirmText).toBe("确认切换");
   });
 
   // 同一提供商内换模型是热切换（`set_model` 控制请求），不重启、不打断这一轮，
@@ -578,7 +578,7 @@ describe("ChatPane 换模型时的容量重启", () => {
     const options = vi.mocked(askConfirm).mock.calls[0][0];
     expect(options.title).toBe("切换模型");
     expect(String(options.message)).toContain("正在进行的一轮会被中断");
-    expect(options.confirmText).toBe("重启并切换");
+    expect(options.confirmText).toBe("确认切换");
   });
 });
 
@@ -690,7 +690,7 @@ describe("ChatPane 切推理等级", () => {
     const options = vi.mocked(askConfirm).mock.calls[0][0];
     expect(options.title).toBe("切换推理等级");
     expect(String(options.message)).toContain("正在进行的一轮会被中断");
-    expect(options.confirmText).toBe("重启并切换");
+    expect(options.confirmText).toBe("确认切换");
   });
 
   // 档位没变时菜单里那一项已经是选中的，点了不重复提交、也不弹框。

@@ -125,7 +125,7 @@ export function ConnectorRow({ connector }: { connector: McpConnector }) {
 
   const beginAuth = async () => {
     if (!activeId) {
-      setError(t("先打开一条对话，授权请求要发给那个 claude 进程", "Open a conversation first — authorization runs inside that claude process"));
+      setError(t("先打开一条对话，授权请求要发给那个编码代理进程", "Open a conversation first — authorization runs inside that agent process"));
       return;
     }
     const res = await startAuth(activeId, "user", connector.name, mcpCallbackUrl(runtimeBase()));
@@ -243,7 +243,7 @@ export function ConnectorRow({ connector }: { connector: McpConnector }) {
                 title={activeId ? undefined : t("先打开一条对话", "Open a conversation first")}
                 onClick={() => {
                   if (!activeId) {
-                    setError(t("先打开一条对话，断开授权要发给那个 claude 进程", "Open a conversation first — signing out runs inside that claude process"));
+                    setError(t("先打开一条对话，断开授权要发给那个编码代理进程", "Open a conversation first — signing out runs inside that agent process"));
                     return;
                   }
                   void logout(activeId, connector.name);
@@ -319,7 +319,7 @@ export function ConnectorSettings() {
           {!activeId && (
             <p className="text-[11px] leading-relaxed text-warn">
               {t(
-                "授权要发给正在运行的 claude 进程：先打开一条对话，再回来点「连接」。",
+                "授权要发给正在运行的编码代理进程：先打开一条对话，再回来点「连接」。",
                 "Authorization runs inside a live claude process — open a conversation first, then come back.",
               )}
             </p>

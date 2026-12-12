@@ -404,14 +404,14 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
       title: t("切换提供商", "Switch provider"),
       message: busy
         ? t(
-            `当前会话的进程是用「${providerName(from)}」启动的，切换到「${providerName(to)}」需要重启 claude 进程才能生效。对话记录与上下文都会保留，正在进行的一轮会被中断。`,
-            `This session was started with "${providerName(from)}"; switching to "${providerName(to)}" requires restarting the claude process. The conversation and its context are kept, but a running turn will be interrupted.`,
+            `当前会话的进程是用「${providerName(from)}」启动的，切换到「${providerName(to)}」切换后会重新加载编码代理的模型配置。对话记录与上下文都会保留，正在进行的一轮会被中断。`,
+            `This session was started with "${providerName(from)}"; switching to "${providerName(to)}" reloads the coding agent's model config. The conversation and its context are kept, but a running turn will be interrupted.`,
           )
         : t(
-            `当前会话的进程是用「${providerName(from)}」启动的，切换到「${providerName(to)}」需要重启 claude 进程才能生效。对话记录与上下文都会保留。`,
-            `This session was started with "${providerName(from)}"; switching to "${providerName(to)}" requires restarting the claude process. The conversation and its context are kept.`,
+            `当前会话的进程是用「${providerName(from)}」启动的，切换到「${providerName(to)}」切换后会重新加载编码代理的模型配置。对话记录与上下文都会保留。`,
+            `This session was started with "${providerName(from)}"; switching to "${providerName(to)}" reloads the coding agent's model config. The conversation and its context are kept.`,
           ),
-      confirmText: t("重启并切换", "Restart and switch"),
+      confirmText: t("确认切换", "Switch"),
     });
 
   /**
@@ -426,14 +426,14 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
       title: t("切换推理等级", "Switch reasoning level"),
       message: busy
         ? t(
-            `推理等级从「${effortLabel(from)}」改到「${effortLabel(to)}」需要重启 claude 进程才能生效。对话记录与上下文都会保留，正在进行的一轮会被中断。`,
-            `Changing the reasoning level from "${effortLabel(from)}" to "${effortLabel(to)}" requires restarting the claude process. The conversation and its context are kept, but a running turn will be interrupted.`,
+            `推理等级从「${effortLabel(from)}」改到「${effortLabel(to)}」切换后会重新加载编码代理的模型配置。对话记录与上下文都会保留，正在进行的一轮会被中断。`,
+            `Changing the reasoning level from "${effortLabel(from)}" to "${effortLabel(to)}" reloads the coding agent's model config. The conversation and its context are kept, but a running turn will be interrupted.`,
           )
         : t(
-            `推理等级从「${effortLabel(from)}」改到「${effortLabel(to)}」需要重启 claude 进程才能生效。对话记录与上下文都会保留。`,
-            `Changing the reasoning level from "${effortLabel(from)}" to "${effortLabel(to)}" requires restarting the claude process. The conversation and its context are kept.`,
+            `推理等级从「${effortLabel(from)}」改到「${effortLabel(to)}」切换后会重新加载编码代理的模型配置。对话记录与上下文都会保留。`,
+            `Changing the reasoning level from "${effortLabel(from)}" to "${effortLabel(to)}" reloads the coding agent's model config. The conversation and its context are kept.`,
           ),
-      confirmText: t("重启并切换", "Restart and switch"),
+      confirmText: t("确认切换", "Switch"),
     });
 
   /**
@@ -461,14 +461,14 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
       title: t("切换模型", "Switch model"),
       message: busy
         ? t(
-            `新模型的容量（${capacity(from)} → ${capacity(to)}）需要重启 claude 进程才能生效。对话记录与上下文都会保留，正在进行的一轮会被中断。`,
-            `The new model's capacity (${capacity(from)} → ${capacity(to)}) requires restarting the claude process. The conversation and its context are kept, but a running turn will be interrupted.`,
+            `新模型的容量（${capacity(from)} → ${capacity(to)}）切换后会重新加载编码代理的模型配置。对话记录与上下文都会保留，正在进行的一轮会被中断。`,
+            `The new model's capacity (${capacity(from)} → ${capacity(to)}) reloads the coding agent's model config. The conversation and its context are kept, but a running turn will be interrupted.`,
           )
         : t(
-            `新模型的容量（${capacity(from)} → ${capacity(to)}）需要重启 claude 进程才能生效。对话记录与上下文都会保留。`,
-            `The new model's capacity (${capacity(from)} → ${capacity(to)}) requires restarting the claude process. The conversation and its context are kept.`,
+            `新模型的容量（${capacity(from)} → ${capacity(to)}）切换后会重新加载编码代理的模型配置。对话记录与上下文都会保留。`,
+            `The new model's capacity (${capacity(from)} → ${capacity(to)}) reloads the coding agent's model config. The conversation and its context are kept.`,
           ),
-      confirmText: t("重启并切换", "Restart and switch"),
+      confirmText: t("确认切换", "Switch"),
     });
   };
 

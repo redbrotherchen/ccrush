@@ -219,7 +219,7 @@ func (a *app) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	// 之后任何「启动 ccrush」）。所以不是修 bug，是这个动作不该存在。
 	if action == "restart" {
 		writeErr(w, "面板不提供重启：重启 Web 控制台会让发起请求的连接先断，启动步骤跑不到。"+
-			"请在应用中心重启动应用，或执行 systemctl --user restart ccrush.service。",
+			"请在飞牛应用中心重启该应用。",
 			http.StatusConflict)
 		return
 	}

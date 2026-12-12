@@ -22,10 +22,11 @@
 // 刷新），另有「每 token 每 24 小时 10 条主动消息」的配额，且 claw 同时只能绑
 // 一个 agent——这三件事互相独立，必须分别写清楚，不能让用户以为「配好就能随便发」。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useT } from "../../../lib/i18n";
 import { useImStore } from "../../../store/useImStore";
 import type { ImRuntimePayload } from "../../../transport/security";
+import { apiFetch } from "../../../lib/runtime";
 import { Button } from "../../common/Button";
 import { IconAlert } from "../../common/Icons";
 import { Section, SettingRow, SettingRows } from "./Section";
@@ -317,6 +318,108 @@ function RuntimeCard({
   );
 }
 
+/**
+ * 微信扫码绑定：申请登录二维码 → 长轮询状态 → confirmed 时把 bot_token 回填到 token 字段。
+ * 二维码 PNG 由后端生成（base64），前端直接 <img>，不需要二维码库。
+ */
+function WeixinQrBind({ onToken }: { onToken: (token: string) => void }) {
+  const t = useT();
+  const [qr, setQr] = useState<{ id: string; png: string; url: string } | null>(null);
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const alive = useRef(true);
+  useEffect(() => () => { alive.current = false; }, []);
+
+  const poll = async (id: string) => {
+    for (;;) {
+      if (!alive.current) return;
+      let d: { status?: string; bot_token?: string } | null = null;
+      try {
+        d = await apiFetch<{ status?: string; bot_token?: string }>(
+          `/api/im/weixin/qr/poll?qrcode=${encodeURIComponent(id)}`,
+          { timeoutMs: 40_000 },
+        );
+      } catch {
+        // 长轮询超时或网络抖动：稍等再试，用户取消后用 alive 退出。
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      if (!alive.current) return;
+      setStatus(d.status ?? "");
+      if (d.status === "confirmed" || d.status === "binded_redirect") {
+        if (d.bot_token) onToken(d.bot_token);
+        setQr(null);
+        setStatus("");
+        return;
+      }
+      if (d.status === "expired") {
+        setQr(null);
+        setErr(t("二维码已过期，请重新生成。", "QR code expired, please regenerate."));
+        return;
+      }
+      // wait / scaned / need_verifycode … 继续轮询
+    }
+  };
+
+  const start = async () => {
+    setBusy(true);
+    setErr(null);
+    setStatus("");
+    try {
+      const d = await apiFetch<{ qrcode: string; qrcode_png_base64?: string; qrcode_url?: string }>(
+        "/api/im/weixin/qr/start",
+        { method: "POST", timeoutMs: 15_000 },
+      );
+      setQr({ id: d.qrcode, png: d.qrcode_png_base64 ?? "", url: d.qrcode_url ?? "" });
+      void poll(d.qrcode);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!qr) {
+    return (
+      <div className="flex items-center gap-2">
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => void start()}>
+          {busy ? t("正在获取二维码…", "Fetching QR…") : t("扫码绑定微信", "Scan to bind")}
+        </Button>
+        {err && <span className="text-[11px] text-danger">{err}</span>}
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col items-center gap-2 rounded-lg border border-line bg-panel p-3">
+      {qr.png ? (
+        <img
+          src={`data:image/png;base64,${qr.png}`}
+          alt={t("微信登录二维码", "WeChat login QR")}
+          className="h-[220px] w-[220px] rounded bg-white p-1"
+        />
+      ) : (
+        <span className="break-all text-[11px] text-muted">{qr.url}</span>
+      )}
+      <span className="text-[11px] text-muted">
+        {status === "scaned"
+          ? t("已扫码，请在手机上确认", "Scanned — confirm on your phone")
+          : t("请用微信扫描二维码", "Scan with WeChat")}
+      </span>
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => {
+          setQr(null);
+          setStatus("");
+        }}
+      >
+        {t("取消", "Cancel")}
+      </Button>
+    </div>
+  );
+}
+
 export function ImSettings() {
   const t = useT();
   /** 当前展开配置的渠道（同一时刻只展开一个，六个全展开会有几十个输入框）。 */
@@ -428,6 +531,18 @@ export function ImSettings() {
                           />
                         </SettingRow>
                       ))}
+                      {ch.key === "weixin" && (
+                        <SettingRow
+                          title={t("扫码绑定", "Scan to bind")}
+                          desc={t(
+                            "用手机微信扫码，确认后自动获取并填入上面的 Bearer Token（无需手动粘贴）。",
+                            "Scan with WeChat; the Bearer Token is fetched and filled automatically.",
+                          )}
+                          stacked
+                        >
+                          <WeixinQrBind onToken={(tok) => setField("weixin", "token", tok)} />
+                        </SettingRow>
+                      )}
                     </SettingRows>
                     <div className="mt-3 flex items-center justify-end gap-2">
                       {dirty(ch.key) && (
