@@ -147,7 +147,7 @@ export interface ApiInit extends RequestInit {
 }
 
 /** 默认请求上限：所有接口都在毫秒级回，30 秒已经是很宽的兜底。 */
-export const DEFAULT_API_TIMEOUT_MS = 30_000;
+export const DEFAULT_API_TIMEOUT_MS = 60_000;
 
 /** 给调用方用的超时文案，测试与错误分类共用。 */
 export const API_TIMEOUT_MESSAGE = "请求超时：后端在限定时间内没有响应";

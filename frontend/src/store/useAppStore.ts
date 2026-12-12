@@ -1957,7 +1957,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       // 同一提供商：模型只是请求参数，热切换即可。
       if ((sess.provider ?? "") === provider) {
         clients.get(id)?.send({ kind: "model", model });
-        await get().refreshSessions();
+        void get().refreshSessions().catch(() => {});
         // 服务端 meta 由那条控制请求更新，但 refreshSessions 可能抢在它之前返回；
         // 本机先把显示补上，否则输入框会退回旧模型直到下次刷新。
         set((s) => ({
@@ -1971,7 +1971,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       // 提供商不同：ccrush 的 SetModel 带 provider（由 model 名反推），重载 agent
       // 即生效，不需要重启进程。发 WS model 命令热切换。
       clients.get(id)?.send({ kind: "model", model });
-      await get().refreshSessions();
+      void get().refreshSessions().catch(() => {});
       set((s) => ({ sessions: s.sessions.map((x) => (x.id === id ? { ...x, provider, model } : x)) }));
       await get().applyEffortChange(id, effort ?? "");
       return;
@@ -2007,7 +2007,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     // 同一提供商：模型热切换；档位或容量变了则按记录重开。
     if ((curSess.provider ?? "") === provider) {
       clients.get(id)?.send({ kind: "model", model });
-      await get().refreshSessions();
+      void get().refreshSessions().catch(() => {});
       // 同新对话那条：refreshSessions 可能抢在服务端更新 meta 之前回来。
       set((s) => ({
         sessions: s.sessions.map((x) => (x.id === id ? { ...x, provider, model } : x)),
@@ -2021,7 +2021,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
     // 跨提供商：发 WS model 命令（SetModel 带 provider，重载 agent 立即生效）。
     clients.get(id)?.send({ kind: "model", model });
-    await get().refreshSessions();
+    void get().refreshSessions().catch(() => {});
     set((s) => ({ sessions: s.sessions.map((x) => (x.id === id ? { ...x, provider, model } : x)) }));
     await get().applyEffortChange(id, nextEffort);
   },
