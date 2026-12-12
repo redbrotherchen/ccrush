@@ -334,9 +334,9 @@ function WeixinQrBind({ onToken }: { onToken: (token: string) => void }) {
   const poll = async (id: string) => {
     for (;;) {
       if (!alive.current) return;
-      let d: { status?: string; bot_token?: string } | null = null;
+      let d: { status?: string; bot_token?: string; ilink_bot_id?: string } | null = null;
       try {
-        d = await apiFetch<{ status?: string; bot_token?: string }>(
+        d = await apiFetch<{ status?: string; bot_token?: string; ilink_bot_id?: string }>(
           `/api/im/weixin/qr/poll?qrcode=${encodeURIComponent(id)}`,
           { timeoutMs: 40_000 },
         );
@@ -348,7 +348,12 @@ function WeixinQrBind({ onToken }: { onToken: (token: string) => void }) {
       if (!alive.current) return;
       setStatus(d.status ?? "");
       if (d.status === "confirmed" || d.status === "binded_redirect") {
-        if (d.bot_token) onToken(d.bot_token);
+        if (d.bot_token) {
+          // 可用的微信 token 是 `accountId:secret` 复合格式（picoclaw 同款），不是裸 secret；
+          // accountId 就是 ilink_bot_id。只填裸 secret，ccrush 当 Bearer 拉不到消息。
+          const tok = d.ilink_bot_id ? `${d.ilink_bot_id}:${d.bot_token}` : d.bot_token;
+          onToken(tok);
+        }
         setQr(null);
         setStatus("");
         return;
