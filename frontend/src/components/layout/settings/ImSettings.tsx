@@ -322,7 +322,7 @@ function RuntimeCard({
  * 微信扫码绑定：申请登录二维码 → 长轮询状态 → confirmed 时把 bot_token 回填到 token 字段。
  * 二维码 PNG 由后端生成（base64），前端直接 <img>，不需要二维码库。
  */
-function WeixinQrBind({ onToken }: { onToken: (token: string) => void }) {
+function WeixinQrBind({ onToken, onBaseUrl }: { onToken: (token: string) => void; onBaseUrl?: (u: string) => void }) {
   const t = useT();
   const [qr, setQr] = useState<{ id: string; png: string; url: string } | null>(null);
   const [status, setStatus] = useState("");
@@ -334,9 +334,9 @@ function WeixinQrBind({ onToken }: { onToken: (token: string) => void }) {
   const poll = async (id: string) => {
     for (;;) {
       if (!alive.current) return;
-      let d: { status?: string; bot_token?: string; ilink_bot_id?: string } | null = null;
+      let d: { status?: string; bot_token?: string; ilink_bot_id?: string; baseurl?: string } | null = null;
       try {
-        d = await apiFetch<{ status?: string; bot_token?: string; ilink_bot_id?: string }>(
+        d = await apiFetch<{ status?: string; bot_token?: string; ilink_bot_id?: string; baseurl?: string }>(
           `/api/im/weixin/qr/poll?qrcode=${encodeURIComponent(id)}`,
           { timeoutMs: 40_000 },
         );
@@ -354,6 +354,9 @@ function WeixinQrBind({ onToken }: { onToken: (token: string) => void }) {
           const tok = d.ilink_bot_id ? `${d.ilink_bot_id}:${d.bot_token}` : d.bot_token;
           onToken(tok);
         }
+        // baseurl 是该 bot 绑定的 IDC 网关地址，必须一起回填；用默认 ilinkai 连不上就
+        // 表现为「clawbot 没上线 / 无法连接」。
+        if (d.baseurl && onBaseUrl) onBaseUrl(d.baseurl);
         setQr(null);
         setStatus("");
         return;
@@ -545,7 +548,7 @@ export function ImSettings() {
                           )}
                           stacked
                         >
-                          <WeixinQrBind onToken={(tok) => setField("weixin", "token", tok)} />
+                          <WeixinQrBind onToken={(tok) => setField("weixin", "token", tok)} onBaseUrl={(u) => setField("weixin", "baseUrl", u)} />
                         </SettingRow>
                       )}
                     </SettingRows>
