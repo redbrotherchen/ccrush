@@ -332,12 +332,20 @@ function WeixinQrBind({ onToken, onBaseUrl }: { onToken: (token: string) => void
   useEffect(() => () => { alive.current = false; }, []);
 
   const poll = async (id: string) => {
+    // scaned_but_redirect：网关把会话挪到用户所属 IDC，后续轮询必须换主机继续问，
+    // 否则永远停在 wait——这是旧版「扫了码也一直不确认」的根因之一。
+    let host = "";
     for (;;) {
       if (!alive.current) return;
-      let d: { status?: string; bot_token?: string; ilink_bot_id?: string; baseurl?: string } | null = null;
+      let d: {
+        status?: string; bot_token?: string; baseurl?: string; redirect_host?: string;
+      } | null = null;
       try {
-        d = await apiFetch<{ status?: string; bot_token?: string; ilink_bot_id?: string; baseurl?: string }>(
-          `/api/im/weixin/qr/poll?qrcode=${encodeURIComponent(id)}`,
+        d = await apiFetch<{
+          status?: string; bot_token?: string; baseurl?: string; redirect_host?: string;
+        }>(
+          `/api/im/weixin/qr/poll?qrcode=${encodeURIComponent(id)}` +
+            (host ? `&host=${encodeURIComponent(host)}` : ""),
           { timeoutMs: 40_000 },
         );
       } catch {
@@ -347,12 +355,14 @@ function WeixinQrBind({ onToken, onBaseUrl }: { onToken: (token: string) => void
       }
       if (!alive.current) return;
       setStatus(d.status ?? "");
+      if (d.redirect_host) host = d.redirect_host;
       if (d.status === "confirmed" || d.status === "binded_redirect") {
         if (d.bot_token) {
-          // 可用的微信 token 是 `accountId:secret` 复合格式（picoclaw 同款），不是裸 secret；
-          // accountId 就是 ilink_bot_id。只填裸 secret，ccrush 当 Bearer 拉不到消息。
-          const tok = d.ilink_bot_id ? `${d.ilink_bot_id}:${d.bot_token}` : d.bot_token;
-          onToken(tok);
+          // 服务端下发的 bot_token 本身就是 `accountId@im.bot:secret` 复合串
+          // （对照官方 openclaw-weixin 与 DSH dsh-im-connect 实测），直接当 Bearer 用。
+          // 旧版在这里又拼了一层 ilink_bot_id 前缀，造成 accountId 重复、认证 -14——
+          // 「扫码后一直绑不上」的头号根因。后端协议层也有兜底归一化，别再拼回去。
+          onToken(d.bot_token);
         }
         // baseurl 是该 bot 绑定的 IDC 网关地址，必须一起回填；用默认 ilinkai 连不上就
         // 表现为「clawbot 没上线 / 无法连接」。
@@ -366,7 +376,12 @@ function WeixinQrBind({ onToken, onBaseUrl }: { onToken: (token: string) => void
         setErr(t("二维码已过期，请重新生成。", "QR code expired, please regenerate."));
         return;
       }
-      // wait / scaned / need_verifycode … 继续轮询
+      if (d.status === "verify_code_blocked") {
+        setQr(null);
+        setErr(t("验证码错误次数过多，本次绑定被中止，请重新扫码。", "Too many wrong verification codes; binding aborted. Scan again."));
+        return;
+      }
+      // wait / scaned / scaned_but_redirect / need_verifycode … 继续轮询
     }
   };
 

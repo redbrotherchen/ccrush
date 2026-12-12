@@ -150,7 +150,10 @@ func buildIMChannel(name string, cfg imChannelConfig, hc *http.Client, dataDir s
 		}
 		ch := &weixinChannel{
 			cfg: weixin.Config{
-				Token:    cfg.get("token"),
+				// 旧版扫码曾在 bot_token 前多拼一层 ilink_bot_id，存下
+				// `id:id@im.bot:secret` 或 `id@im.bot:id@im.bot:secret` 这类脏值，
+				// 认证一律 -14。这里兜底归一化，老配置无需重扫即可自愈。
+				Token:    weixin.NormalizeBotToken(cfg.get("token")),
 				BaseURL:  cfg.get("baseUrl"),
 				Contexts: weixin.NewContextStoreAt(tokenPath),
 			},

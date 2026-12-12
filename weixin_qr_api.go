@@ -52,6 +52,9 @@ func (a *app) handleWeixinQRPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	qrID := strings.TrimSpace(r.URL.Query().Get("qrcode"))
 	verify := strings.TrimSpace(r.URL.Query().Get("verify_code"))
+	// scaned_but_redirect 时网关把会话挪到别的 IDC：前端把上一次拿到的
+	// redirect_host 原样带回来，这里就继续问那台主机（接口保持无状态）。
+	host := strings.TrimSpace(r.URL.Query().Get("host"))
 	if qrID == "" {
 		writeErr(w, "缺少 qrcode", http.StatusBadRequest)
 		return
@@ -62,16 +65,17 @@ func (a *app) handleWeixinQRPoll(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	cfg := weixin.Config{}
-	st, err := cfg.GetQRCodeStatus(ctx, nil, qrID, verify)
+	st, err := cfg.GetQRCodeStatusOn(ctx, nil, host, qrID, verify)
 	if err != nil {
 		writeErr(w, "查询登录状态失败："+err.Error(), http.StatusBadGateway)
 		return
 	}
 	writeJSON(w, map[string]any{
 		"status":        st.Status,
-		"bot_token":     st.BotToken,
+		"bot_token":     st.BotToken, // 协议层已 NormalizeBotToken，可直接当 Bearer
 		"ilink_bot_id":  st.ILinkBotID,
 		"baseurl":       st.BaseURL,
 		"ilink_user_id": st.ILinkUserID,
+		"redirect_host": st.RedirectHost,
 	})
 }
