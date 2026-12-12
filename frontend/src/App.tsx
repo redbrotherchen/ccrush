@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppStore } from "./store/useAppStore";
-import { getToken } from "./lib/runtime";
+import { getToken, onAuthExpired } from "./lib/runtime";
 import { applyPreferences, clampFont, watchSystemTheme } from "./lib/theme";
 import { installAutofillGuard } from "./lib/autofill";
 import { I18nProvider, useT } from "./lib/i18n";
@@ -109,6 +109,10 @@ function AppShell() {
   /** 侧栏功能区当前打开的整页视图；null = 回到对话区。 */
   const [view, setView] = useState<FeatureKey | null>(null);
   const [tokenEpoch, setTokenEpoch] = useState(0);
+  // 运行中登录态失效（令牌过期 / 被改密码）：请求层收到 401 会广播，这里切到登录页。
+  // 不靠 bootstrap 的 error——那只在首屏拉配置时才会置位，之后的 WS/轮询请求
+  // 401 不会回填它，界面就会静默地停在旧数据上，用户不知道要重新登录。
+  const [authExpired, setAuthExpired] = useState(false);
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [rightOpen, setRightOpen] = useState(readRightOpen);
   const subagentView = useAppStore((s) => s.subagentView);
@@ -137,6 +141,9 @@ function AppShell() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap, tokenEpoch]);
+
+  // 订阅请求层的「鉴权失效」广播：任何已鉴权请求回 401 就弹登录页。
+  useEffect(() => onAuthExpired(() => setAuthExpired(true)), []);
 
   /**
    * 语法高亮的首次编译（约 0.3s）放到空闲时做：否则它会落在「正文里第一块代码要
@@ -250,9 +257,18 @@ function AppShell() {
   // 任何 API 回 unauthorized（没凭据 / 密码被改 / 从 unix 入口换到 TCP 端口）
   // 都必须进入鉴权页，而不是停在「无法连接服务」或让界面继续显示错误条。
   // 本地即使存着旧凭据也要让用户重新输入。
-  const unauthorized = (error ?? "").toLowerCase().includes("unauthorized");
+  const unauthorized =
+    (error ?? "").toLowerCase().includes("unauthorized") || authExpired;
   if (!loading && unauthorized) {
-    return <TokenGate onSaved={() => setTokenEpoch((n) => n + 1)} stale={Boolean(getToken())} />;
+    return (
+      <TokenGate
+        onSaved={() => {
+          setAuthExpired(false);
+          setTokenEpoch((n) => n + 1);
+        }}
+        stale={Boolean(getToken())}
+      />
+    );
   }
 
   if (!info) {

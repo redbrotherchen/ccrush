@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path"
@@ -509,20 +510,17 @@ func (a *app) handleWorkspaceDelete(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, "撤销授权失败："+err.Error(), http.StatusBadGateway)
 			return
 		}
+		// 复核：crush 的工作区是**按客户端持有**的，别的客户端（crush TUI、
+		// 别的 Web UI、harness 后台）认领的工作区，本进程用固定 client_id 删除
+		// 会被静默忽略——返回 200，实际还在。不复核的话界面表现为「点了删除没反应」。
+		// 复核后仍在的，退化为隐藏：本进程确实无权注销它，但至少让它从本界面消失。
+		if a.workspaceStillPresent(r.Context(), target) {
+			a.hideWorkspacePath(p)
+			log.Printf("工作区 %s 由其他客户端持有，删除无效，已改为从本界面隐藏", p)
+		}
 	} else {
 		// 注册表里本来就没有它：仍然记一笔隐藏，免得旧版本留下的隐藏项又冒出来。
-		a.mu.Lock()
-		found := false
-		for _, h := range a.state.HiddenWorkspaces {
-			if h == p {
-				found = true
-				break
-			}
-		}
-		if !found {
-			a.state.HiddenWorkspaces = append(a.state.HiddenWorkspaces, p)
-		}
-		a.mu.Unlock()
+		a.hideWorkspacePath(p)
 	}
 	// 无论它在不在 crush 注册表里，都要从授权清单里去掉：清单决定「重启后
 	// 重新 claim 谁」，留着它就等于让「移除」在下次重启时被撤销。
@@ -544,7 +542,35 @@ func (a *app) handleWorkspaceDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, payload)
 }
 
-// handleWorkspaceRename 只改前端显示名，真实目录保持不变。
+// workspaceStillPresent 报告某个 workspace id 是否仍在引擎的注册表里。
+// 用于删除后复核：crush 对「非持有者」的 DELETE 会静默忽略（200 但没删），
+// 只有再查一次才知道到底删掉没有。
+func (a *app) workspaceStillPresent(ctx context.Context, wsID string) bool {
+	list, err := a.crush.ListWorkspaces(ctx)
+	if err != nil {
+		return false // 取不到就当作已删除，不额外折腾用户
+	}
+	for _, ws := range list {
+		if ws.ID == wsID {
+			return true
+		}
+	}
+	return false
+}
+
+// hideWorkspacePath 把一个 path 记进隐藏名单（幂等）。
+// 用在「本进程无权真正注销它，但要让界面不再显示」的场合。
+func (a *app) hideWorkspacePath(p string) {
+	p = filepath.Clean(p)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, h := range a.state.HiddenWorkspaces {
+		if filepath.Clean(h) == p {
+			return
+		}
+	}
+	a.state.HiddenWorkspaces = append(a.state.HiddenWorkspaces, p)
+}
 func (a *app) handleWorkspaceRename(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path string `json:"path"`

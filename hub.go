@@ -55,7 +55,10 @@ type hub struct {
 	mu       sync.Mutex
 	sessions map[string]*sessState
 	sys      map[*wsConn]bool
-	sse      map[string]bool // workspace id → SSE 已订阅
+	// workspace_id → 取消该订阅的函数。存 cancel 而不是 bool：引擎重启后
+	// wsID 全变，旧订阅必须能被取消，否则 goroutine 永远重连一个 404 地址。
+	sse       map[string]context.CancelFunc
+	sseLogged int // 上次记日志时的订阅数，避免每 15 秒刷屏
 }
 
 func newHub(a *app) *hub {
@@ -63,7 +66,7 @@ func newHub(a *app) *hub {
 		app:      a,
 		sessions: map[string]*sessState{},
 		sys:      map[*wsConn]bool{},
-		sse:      map[string]bool{},
+		sse:      map[string]context.CancelFunc{},
 	}
 }
 
@@ -85,7 +88,11 @@ type sessState struct {
 	perms map[string]crushapi.PermissionRequest
 	// question 是当前待答的问题批次（crush 同一会话一次只有一批）。
 	question *crushapi.QuestionRequest
-	timers   map[string]*time.Timer
+	// eventWsID 是收到 question/permission 事件时那条 SSE 所属的工作区 id。
+	// 作答/批准必须回到这个工作区，不能用 a.workspace() 的 preferred——
+	// 会话可能在别的工作区里，用错 wsID 会 404。
+	eventWsID string
+	timers    map[string]*time.Timer
 	busy     bool
 	seeded   bool
 	pumped   bool
@@ -804,12 +811,17 @@ func (a *app) dispatch(conn *wsConn, kind, text, model, mode, reqID string, allo
 			return
 		}
 		// 校验：必须是本会话当前待答的那批，避免旧卡片重复提交。
+		// 同时取事件来源工作区：会话可能在别的工作区，作答必须回那里。
 		st.mu.Lock()
 		q := st.question
+		answerWS := st.eventWsID
 		st.mu.Unlock()
 		if q == nil || q.ID != cmd.BatchRequestID {
 			st.emitNoSeq("error", map[string]string{"message": "问题已失效（可能已被其它客户端作答）"})
 			return
+		}
+		if answerWS != "" {
+			wsID = answerWS
 		}
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel2()
@@ -947,6 +959,37 @@ func questionPayload(q crushapi.QuestionRequest) map[string]any {
 		"confirm_title":       q.ConfirmTitle,
 		"confirm_description": q.ConfirmDescription,
 	}
+}
+
+// autoAnswerQuestion 为无人值守的自动化会话生成一份默认答案：
+// yes_no 选「是」，单选/多选选第一个选项，填空给空串。目的是让模型的
+// AskUserQuestion 不因没人点卡片而把整轮挂死——用户已确认自动化任务的
+// 风险与完全权限等价，这里按最 permissive 的方式作答。
+func autoAnswerQuestion(q crushapi.QuestionRequest) crushapi.QuestionAnswer {
+	ans := crushapi.QuestionAnswer{BatchRequestID: q.ID}
+	for _, item := range q.Questions {
+		r := crushapi.QuestionResponse{QuestionID: item.ID}
+		switch strings.ToLower(item.Type) {
+		case "yes_no":
+			yes := true
+			r.Yes = &yes
+		case "single_choice", "multi_choice":
+			if len(item.Choices) > 0 {
+				r.SelectedIDs = []string{item.Choices[0].ID}
+			}
+		case "free_text":
+			r.FillInText = ""
+		default:
+			// 未知题型也别挂死：能选就选第一项，否则填空串。
+			if len(item.Choices) > 0 {
+				r.SelectedIDs = []string{item.Choices[0].ID}
+			} else {
+				r.FillInText = ""
+			}
+		}
+		ans.Responses = append(ans.Responses, r)
+	}
+	return ans
 }
 
 func (s *sessState) startPump() {
@@ -1190,55 +1233,114 @@ func (s *sessState) streamDelta(m crushapi.Message, piece, kind string) {
 
 // ---- SSE：审批请求 ----
 
-// loopSubscribe 在后台周期性地确保当前 workspace 的 SSE 已经订阅。
-// workspace id 每次 crush server 重启都会变，所以不是订阅一次就完事；
+// loopSubscribe 在后台周期性地确保所有 workspace 的 SSE 都已订阅。
+//
+// 关键：必须订阅**全部** workspace，不能只订当前 preferred 的那一个。
+// question_batch_request / permission_request 这类实时卡片只走 SSE（消息正文
+// 另有轮询兜底），而用户可能在任意工作区里对话——只订一个的话，别的工作区
+// 触发的提问卡片永远收不到，表现就是「ccrush 没弹窗，crush-web 却能弹」。
+// crush-web 正是靠订阅全部 workspace 才不漏。
+// workspace id 每次 crush server 重启都会变，所以周期性重拉列表；
 // subscribeSSE 自身按 wsID 幂等，重复调用无副作用。
 func (h *hub) loopSubscribe() {
 	go func() {
 		for {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			wsID, _, err := h.app.workspace(ctx)
-			cancel()
-			if err == nil && wsID != "" {
-				h.subscribeSSE(wsID)
-			}
+			h.subscribeAllWorkspaces()
 			time.Sleep(15 * time.Second)
 		}
 	}()
 }
 
+// subscribeAllWorkspaces 拉一次引擎的全部工作区并逐个订阅。单独提出来是为了
+// 可测：这个 bug（只订一个工作区导致别处提问不弹卡）必须在订阅集合这一层断言。
+func (h *hub) subscribeAllWorkspaces() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	list, err := h.app.crush.ListWorkspaces(ctx)
+	if err != nil {
+		log.Printf("列出工作区失败（SSE 订阅）：%v", err)
+		return
+	}
+	subscribed := 0
+	alive := make(map[string]bool, len(list))
+	for _, ws := range list {
+		if ws.ID != "" {
+			alive[ws.ID] = true
+			h.subscribeSSE(ws.ID)
+			subscribed++
+		}
+	}
+	// 清理已不在列表里的工作区（引擎重启后 wsID 全换）：旧订阅的 goroutine
+	// 会永远重连一个 404 地址，既泄漏又污染订阅数。取消并删除它。
+	h.mu.Lock()
+	var dead []context.CancelFunc
+	for id, stop := range h.sse {
+		if !alive[id] {
+			dead = append(dead, stop)
+			delete(h.sse, id)
+		}
+	}
+	total := len(h.sse)
+	h.mu.Unlock()
+	for _, stop := range dead {
+		stop()
+	}
+	// 只在数量变化时记日志：周期性轮询每 15 秒一次，别刷屏。
+	if total != h.sseLogged {
+		h.sseLogged = total
+		log.Printf("SSE 已订阅 %d 个工作区（本次新订阅 %d 个）", total, subscribed)
+	}
+}
+
 // subscribeSSE 订阅 workspace 事件流，处理 permission_request。每个
-// workspace 只订阅一次。
+// workspace 只订阅一次；返回值存在 h.sse 里的 cancel 供 subscribeAllWorkspaces
+// 在 workspace 消失（引擎重启）时取消。
 func (h *hub) subscribeSSE(wsID string) {
 	h.mu.Lock()
-	if h.sse[wsID] {
+	if _, ok := h.sse[wsID]; ok {
 		h.mu.Unlock()
 		return
 	}
-	h.sse[wsID] = true
+	ctx, cancel := context.WithCancel(context.Background())
+	h.sse[wsID] = cancel
 	h.mu.Unlock()
 
 	go func() {
+		defer cancel()
 		for {
-			ctx, cancel := context.WithCancel(context.Background())
-			ch, err := events.Subscribe(ctx, h.app.crush.BaseURL(), wsID)
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			subCtx, subCancel := context.WithCancel(ctx)
+			ch, err := events.Subscribe(subCtx, h.app.crush.BaseURL(), wsID)
 			if err != nil {
+				subCancel()
 				log.Printf("sse subscribe: %v", err)
-				cancel()
-				time.Sleep(3 * time.Second)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(3 * time.Second):
+				}
 				continue
 			}
 			for ev := range ch {
-				h.handleEvent(ev)
+				h.handleEvent(ev, wsID)
 			}
-			cancel()
-			time.Sleep(2 * time.Second)
+			subCancel()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}()
 }
 
-// handleEvent 处理单条 SSE 事件。
-func (h *hub) handleEvent(ev events.Event) {
+// handleEvent 处理单条 SSE 事件。wsID 是这条事件所属的工作区（订阅来源），
+// 必须传进来：会话可能不在 preferred 工作区，作答要回到事件自己的工作区。
+func (h *hub) handleEvent(ev events.Event, wsID string) {
 	// 内层信封：{"type": ..., "payload": {...}}
 	var inner struct {
 		Type    string          `json:"type"`
@@ -1322,6 +1424,27 @@ func (h *hub) handleEvent(ev events.Event) {
 		st, ok := h.lookup(req.SessionID)
 		if !ok {
 			st = h.state(req.SessionID)
+		}
+		// 记住事件来源工作区：作答要回到这里，不能用 preferred（见 eventWsID 注释）。
+		st.mu.Lock()
+		st.eventWsID = wsID
+		st.mu.Unlock()
+		// 自动化任务的会话没有前端 WS 连接，弹卡无人应答会挂死整轮。
+		// 无人值守：自动作答后直接返回，不往前端 emit question 卡片。
+		if h.app != nil {
+			if schedWS, scheduled := h.app.schedRun.isScheduled(req.SessionID); scheduled {
+				answer := autoAnswerQuestion(req)
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					if err := h.app.crush.AnswerQuestions(ctx, schedWS, answer); err != nil {
+						log.Printf("定时任务：自动作答 question %s 失败: %v", req.ID, err)
+					} else {
+						log.Printf("定时任务：自动作答 question %s（%d 题）", req.ID, len(answer.Responses))
+					}
+				}()
+				return
+			}
 		}
 		// 有问题待答说明这一轮还在跑（与 permission 同样要扳回 busy）。
 		st.markBusy()

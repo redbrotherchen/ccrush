@@ -21,6 +21,14 @@ import (
 // defaultTimeout is the client-level timeout for a single HTTP request.
 const defaultTimeout = 15 * time.Second
 
+// ErrUnavailable marks a connection-level failure: the crush server could not
+// be reached at all (connection refused, timeout, DNS, etc.), as opposed to a
+// server that answered with an error status. Callers that must distinguish
+// "engine isn't up right now, retry later" from "engine rejected this request"
+// can test errors.Is(err, ErrUnavailable).
+var ErrUnavailable = errors.New("crush server unavailable")
+
+
 // Client is a client for the crush server /v1 API.
 type Client struct {
 	baseURL string
@@ -131,7 +139,22 @@ func (c *Client) GetSessionMessages(ctx context.Context, wsID, sid string) ([]Me
 // SendMessage sends a prompt to the agent. The server acknowledges with
 // 202 Accepted and runs the turn asynchronously; any other status is an
 // error.
+//
+// crush v1.0.0 引入了 agent coordinator 的显式初始化：新 claim 的工作区
+// GET /agent 会返回 is_ready=false，此时直接 POST /agent 会得到 400
+// "agent coordinator not initialized"。TUI 首次进入工作区时会 init，但
+// web 会话从没走过那条路径，所以这里在每次发消息前做一次廉价检查，
+// 仅在 is_ready=false 时才 init。GET /agent 是幂等的，多一次往返换掉
+// "首次发消息必失败" 是值得的。
 func (c *Client) SendMessage(ctx context.Context, wsID string, msg AgentMessage) error {
+	// 老版本 crush（<1.0.0）和测试 mock 可能没有 GET /agent 端点；检查
+	// 失败不阻塞发送，继续按老方式 POST /agent 以保持向后兼容。
+	info, err := c.GetAgentInfo(ctx, wsID)
+	if err == nil && !info.IsReady {
+		if err := c.InitAgent(ctx, wsID); err != nil {
+			return fmt.Errorf("初始化 agent 失败: %w", err)
+		}
+	}
 	return c.do(ctx, http.MethodPost, "/v1/workspaces/"+wsID+"/agent", msg, nil, http.StatusAccepted)
 }
 
@@ -222,8 +245,13 @@ func (c *Client) SetModel(ctx context.Context, wsID, modelType string, scope int
 // 这是「添加模型后保存」绕不开的一步：全新认领的工作区还没有 agent，
 // 此时 UpdateAgent 会 500 `agent configuration is missing`——不是配置没存，
 // 而是根本没有可重载的 agent。TUI 在首次进入工作区时做的就是 init。
+// v1.0.0 起 /agent/init 要求 body 带 interactive 布尔；老版本忽略这个
+// 字段，所以固定传 false 对两边都安全。
 func (c *Client) InitAgent(ctx context.Context, wsID string) error {
-	return c.do(ctx, http.MethodPost, "/v1/workspaces/"+wsID+"/agent/init", nil, nil, http.StatusOK)
+	body := struct {
+		Interactive bool `json:"interactive"`
+	}{Interactive: false}
+	return c.do(ctx, http.MethodPost, "/v1/workspaces/"+wsID+"/agent/init", body, nil, http.StatusOK)
 }
 
 // UpdateAgent triggers an agent model reload on the server. The TUI calls
@@ -332,7 +360,7 @@ func statusError(resp *http.Response, method, path string, wantStatus int) error
 func wrapConnError(err error) error {
 	var netErr net.Error
 	if errors.Is(err, syscall.ECONNREFUSED) || errors.As(err, &netErr) {
-		return fmt.Errorf("crush server 不可达,是否已运行 crush server?: %w", err)
+		return fmt.Errorf("crush server 不可达,是否已运行 crush server?: %w: %w", ErrUnavailable, err)
 	}
 	return err
 }

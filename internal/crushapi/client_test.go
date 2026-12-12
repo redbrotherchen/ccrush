@@ -305,16 +305,25 @@ func TestGetSessionMessages(t *testing.T) {
 }
 
 func TestSendMessage(t *testing.T) {
-	t.Run("accepted 202", func(t *testing.T) {
+	t.Run("accepted 202 when agent already ready", func(t *testing.T) {
+		var paths []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost || r.URL.Path != "/v1/workspaces/ws1/agent" {
-				t.Errorf("got %s %s, want POST /v1/workspaces/ws1/agent", r.Method, r.URL.Path)
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/workspaces/ws1/agent":
+				// is_ready=true：不该触发 init
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(`{"is_busy":false,"is_ready":true}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/workspaces/ws1/agent":
+				body := decodeBody(t, r)
+				if len(body) != 2 || body["session_id"] != "s1" || body["prompt"] != "hi" {
+					t.Errorf("request body = %v, want exactly {session_id, prompt}", body)
+				}
+				w.WriteHeader(http.StatusAccepted)
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
 			}
-			body := decodeBody(t, r)
-			if len(body) != 2 || body["session_id"] != "s1" || body["prompt"] != "hi" {
-				t.Errorf("request body = %v, want exactly {session_id, prompt}", body)
-			}
-			w.WriteHeader(http.StatusAccepted)
 		}))
 		defer srv.Close()
 
@@ -322,10 +331,54 @@ func TestSendMessage(t *testing.T) {
 		if err := New(srv.URL).SendMessage(context.Background(), "ws1", msg); err != nil {
 			t.Fatalf("SendMessage() error = %v", err)
 		}
+		want := []string{
+			"GET /v1/workspaces/ws1/agent",
+			"POST /v1/workspaces/ws1/agent",
+		}
+		if !reflect.DeepEqual(paths, want) {
+			t.Fatalf("requests = %v, want %v", paths, want)
+		}
+	})
+
+	t.Run("inits agent when not ready", func(t *testing.T) {
+		var inited bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/workspaces/ws1/agent":
+				if inited {
+					w.Write([]byte(`{"is_ready":true}`))
+				} else {
+					w.Write([]byte(`{"is_ready":false}`))
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/workspaces/ws1/agent/init":
+				body := decodeBody(t, r)
+				if v, ok := body["interactive"]; !ok || v != false {
+					t.Errorf("init body = %v, want interactive=false", body)
+				}
+				inited = true
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/workspaces/ws1/agent":
+				w.WriteHeader(http.StatusAccepted)
+			default:
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			}
+		}))
+		defer srv.Close()
+
+		if err := New(srv.URL).SendMessage(context.Background(), "ws1", AgentMessage{}); err != nil {
+			t.Fatalf("SendMessage() error = %v", err)
+		}
+		if !inited {
+			t.Fatal("SendMessage() should have called /agent/init when is_ready=false")
+		}
 	})
 
 	t.Run("200 is not accepted", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/v1/workspaces/ws1/agent" {
+				w.Write([]byte(`{"is_ready":true}`))
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
@@ -726,6 +779,10 @@ func TestInitAgent(t *testing.T) {
 		gotPath = r.URL.Path
 		if r.Method != http.MethodPost {
 			t.Errorf("method = %s, want POST", r.Method)
+		}
+		body := decodeBody(t, r)
+		if v, ok := body["interactive"]; !ok || v != false {
+			t.Errorf("init body = %v, want interactive=false", body)
 		}
 		w.WriteHeader(http.StatusOK)
 	}))

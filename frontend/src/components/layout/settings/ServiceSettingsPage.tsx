@@ -119,6 +119,7 @@ export function ServiceSettingsPage() {
           </SettingRow>
 
           <SettingRow
+            stacked
             title={t("控制", "Controls")}
             desc={
               !engineCapable

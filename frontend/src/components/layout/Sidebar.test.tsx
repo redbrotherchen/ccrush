@@ -44,8 +44,8 @@ describe("Sidebar 自动化任务入口", () => {
     useAppStore.setState({ conversations: [], workspaces: [], currentWorkspace: "", activeId: null });
   });
 
-  // 自动化任务是「长期目标」类入口：和 DSH 一样放在历史记录之上（功能区第一行）。
-  it("自动化任务排在历史记录之上，点击打开面板", () => {
+  // 自动化任务是「长期目标」类入口，放在功能区（工作区列表之上）。
+  it("自动化任务在功能区（工作区上方），点击打开面板", () => {
     const onOpenFeature = vi.fn();
     renderSidebar({ onOpenFeature });
 
@@ -53,26 +53,6 @@ describe("Sidebar 自动化任务入口", () => {
     fireEvent.click(button);
     expect(onOpenFeature).toHaveBeenCalledWith("schedules");
 
-    const history = screen.getByRole("button", { name: "历史记录" });
-    expect(button.compareDocumentPosition(history) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
-});
-
-describe("Sidebar 历史记录入口", () => {
-  beforeEach(() => {
-    useAppStore.setState({ conversations: [], workspaces: [], currentWorkspace: "", activeId: null });
-  });
-
-  // 参照 DSH：功能入口在「新对话」与工作区之间的功能区，一行一个。
-  it("历史记录在功能区（工作区上方），点击打开历史", () => {
-    const onOpenFeature = vi.fn();
-    renderSidebar({ onOpenFeature });
-
-    const button = screen.getByRole("button", { name: "历史记录" });
-    fireEvent.click(button);
-    expect(onOpenFeature).toHaveBeenCalledWith("history");
-
-    // DOM 顺序：历史记录必须排在「工作区」标题之前。
     const workspaces = screen.getByText("工作区");
     expect(button.compareDocumentPosition(workspaces) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
@@ -384,7 +364,7 @@ describe("Sidebar 会话行的管理入口", () => {
   });
 
   // 同一颗图标承载两种语义（已归档是「取消归档」、未归档是「归档」），只靠 tooltip
-  // 分不出来。已归档那一档用主题色，未归档保持灰色——两处（本侧栏与历史记录页）一致。
+  // 分不出来。已归档那一档用主题色，未归档保持灰色。
   it("「取消归档」用主题色，「归档」仍是灰色", () => {
     // 侧栏默认「隐藏已归档」，先切成全部可见，否则这一行根本不在列表里。
     localStorage.setItem("ccweb-sidebar-view", JSON.stringify({ group: "workspace", sort: "recent", archive: "all" }));
@@ -427,33 +407,6 @@ describe("Sidebar 会话行的管理入口", () => {
     fireEvent.click(screen.getByRole("button", { name: "管理对话 会话甲" }));
     expect(screen.getByRole("menu")).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: /复制 Session ID/ })).toBeNull();
-  });
-
-  // 分叉：复制上下文到新会话，标题加自增编号便于在列表里区分（原对话一字不动）。
-  // 为什么不是「（分叉）」：四个字的后缀在单行 truncate 上基本看不到（长标题它就没了），
-  // 而且同一个源分叉两次会堆成「（分叉）（分叉）」。规则见 lib/forkTitle。
-  it("菜单里的分叉会话带上自增编号标题", () => {
-    const forkConversation = vi.fn(async () => true);
-    useAppStore.setState({ forkConversation });
-
-    renderSidebar();
-    fireEvent.click(screen.getByRole("button", { name: "管理对话 会话甲" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "分叉会话" }));
-    expect(forkConversation).toHaveBeenCalledWith("c-menu", "会话甲（1）");
-  });
-
-  // 从一条已经带编号的对话再分叉：编号自增，而不是在整串后面再挂一个。
-  it("对已分叉的对话再分叉时编号自增", () => {
-    useAppStore.setState({
-      conversations: [{ id: "c-menu", cwd: "/w/demo", title: "会话甲（1）", created_at: "", last_active: "2026-01-02T00:00:00Z", messages: 2, archived: false, live: false }],
-    });
-    const forkConversation = vi.fn(async () => true);
-    useAppStore.setState({ forkConversation });
-
-    renderSidebar();
-    fireEvent.click(screen.getByRole("button", { name: "管理对话 会话甲（1）" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "分叉会话" }));
-    expect(forkConversation).toHaveBeenCalledWith("c-menu", "会话甲（2）");
   });
 
   // 菜单里也有置顶（触屏唯一入口）。
@@ -890,7 +843,7 @@ describe("Sidebar 回对话区", () => {
     expect(onOpenChat).toHaveBeenCalledTimes(1);
   });
 
-  // 工作区行尾的「+」是另一个新建入口：漏了它，功能区整页视图（MCP/插件…）开着时
+  // 工作区行尾的「+」是另一个新建入口：漏了它，功能区整页视图（技能中心/自动化…）开着时
   // 新对话只会被建在后台，界面还停在功能页上。
   it("工作区行尾的「+」也先回对话区", () => {
     const onOpenChat = vi.fn();
@@ -1111,31 +1064,25 @@ describe("Sidebar 功能区入口", () => {
     useAppStore.setState({ conversations: [], workspaces: [], currentWorkspace: "", activeId: null });
   });
 
-  // 模型 / 插件 / MCP / 技能中心原来在「设置」页签里，现在和 DSH 一样摆到侧栏功能区。
-  it("模型 / 插件 / MCP / 技能中心都在功能区，点击打开对应的整页视图", () => {
+  // 技能中心与自动化任务都在侧栏功能区（「新对话」与工作区之间），点开对应整页视图。
+  it("技能中心与自动化任务都在功能区，点击打开对应的整页视图", () => {
     const onOpenFeature = vi.fn();
     renderSidebar({ onOpenFeature });
 
-    fireEvent.click(screen.getByRole("button", { name: "模型" }));
-    expect(onOpenFeature).toHaveBeenLastCalledWith("models");
-    fireEvent.click(screen.getByRole("button", { name: "插件" }));
-    expect(onOpenFeature).toHaveBeenLastCalledWith("plugins");
-    fireEvent.click(screen.getByRole("button", { name: "MCP" }));
-    expect(onOpenFeature).toHaveBeenLastCalledWith("mcp");
     fireEvent.click(screen.getByRole("button", { name: "技能中心" }));
     expect(onOpenFeature).toHaveBeenLastCalledWith("skills");
+    fireEvent.click(screen.getByRole("button", { name: "自动化任务" }));
+    expect(onOpenFeature).toHaveBeenLastCalledWith("schedules");
 
-    // 都在工作区列表之上（功能区在「新对话」与工作区之间），模型排第一。
+    // 都在工作区列表之上，技能中心排在自动化任务之前。
     const workspaces = screen.getByText("工作区");
-    for (const name of ["模型", "插件", "MCP", "技能中心", "自动化任务", "历史记录"]) {
+    for (const name of ["技能中心", "自动化任务"]) {
       const button = screen.getByRole("button", { name });
       expect(button.compareDocumentPosition(workspaces) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
-    const models = screen.getByRole("button", { name: "模型" });
-    for (const name of ["插件", "MCP", "技能中心", "自动化任务", "历史记录"]) {
-      const other = screen.getByRole("button", { name });
-      expect(models.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    }
+    const skills = screen.getByRole("button", { name: "技能中心" });
+    const schedules = screen.getByRole("button", { name: "自动化任务" });
+    expect(skills.compareDocumentPosition(schedules) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // 全部固定着时没有「更多」：它只装被取消固定的入口。
     expect(screen.queryByRole("button", { name: "更多" })).toBeNull();
   });
@@ -1149,40 +1096,40 @@ describe("Sidebar 功能区入口", () => {
     expect(screen.queryByTitle("已连接")).toBeNull();
   });
 
-  // 固定按钮就在每一行的右侧（对齐 DSH），取消固定后该行从列表消失、挪进「更多」。
+  // 固定按钮就在每一行的右侧，取消固定后该行从列表消失、挪进「更多」。
   it("行尾的图钉取消固定：入口移入「更多」并缓存到浏览器", () => {
     const { unmount } = renderSidebar();
-    fireEvent.click(screen.getByRole("button", { name: "取消固定 插件" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消固定 技能中心" }));
 
-    expect(screen.queryByRole("button", { name: "插件" })).toBeNull();
-    expect(JSON.parse(localStorage.getItem("ccweb-sidebar-feature-hidden") ?? "[]")).toEqual(["plugins"]);
+    expect(screen.queryByRole("button", { name: "技能中心" })).toBeNull();
+    expect(JSON.parse(localStorage.getItem("ccweb-sidebar-feature-hidden") ?? "[]")).toEqual(["skills"]);
     // 「更多」只在有东西被取消固定时出现。
     expect(screen.getByRole("button", { name: "更多" })).toBeInTheDocument();
 
     unmount();
     renderSidebar();
-    expect(screen.queryByRole("button", { name: "插件" })).toBeNull();
-    expect(screen.getByRole("button", { name: "MCP" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "技能中心" })).toBeNull();
+    expect(screen.getByRole("button", { name: "自动化任务" })).toBeInTheDocument();
   });
 
   it("「更多」里的入口照样能进，行尾图钉把它固定回主列表", () => {
     const onOpenFeature = vi.fn();
     renderSidebar({ onOpenFeature });
 
-    fireEvent.click(screen.getByRole("button", { name: "取消固定 历史记录" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消固定 技能中心" }));
     fireEvent.click(screen.getByRole("button", { name: "更多" }));
     expect(screen.getByRole("menu")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("menuitem", { name: "历史记录" }));
-    expect(onOpenFeature).toHaveBeenCalledWith("history");
+    fireEvent.click(screen.getByRole("menuitem", { name: "技能中心" }));
+    expect(onOpenFeature).toHaveBeenCalledWith("skills");
 
     // 重新固定：菜单里的行尾图钉（点击不关菜单、也不触发进入）。
     fireEvent.click(screen.getByRole("button", { name: "更多" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "固定 历史记录" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "固定 技能中心" }));
     expect(JSON.parse(localStorage.getItem("ccweb-sidebar-feature-hidden") ?? "[]")).toEqual([]);
 
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.getByRole("button", { name: "历史记录" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "技能中心" })).toBeInTheDocument();
   });
 });
 

@@ -1,0 +1,1 @@
+import{Xn as e}from"./index-BicIK1Ew.js";var t=e();function n({tone:e,icon:n,children:r}){return(0,t.jsxs)(`span`,{className:`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] ${e===`ok`?`bg-ok/10 text-ok`:`bg-warn/10 text-warn`}`,children:[n,r]})}export{n as t};

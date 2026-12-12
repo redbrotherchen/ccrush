@@ -34,6 +34,8 @@ type fakeCrush struct {
 	// configSets 记录 config/set 被调用了几次，用于断言「被后端拒绝的写入
 	// 根本没发到上游」。
 	configSets int
+	// answered 记录自动作答的 question 批次，用于断言无人值守应答。
+	answered []crushapi.QuestionAnswer
 }
 
 type fakeSession struct {
@@ -121,6 +123,13 @@ func (f *fakeCrush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.writeJSON(w, map[string]any{})
 		return
 
+	case len(rest) == 2 && rest[0] == "questions" && rest[1] == "answer" && r.Method == http.MethodPost:
+		var ans crushapi.QuestionAnswer
+		_ = json.NewDecoder(r.Body).Decode(&ans)
+		f.answered = append(f.answered, ans)
+		f.writeJSON(w, map[string]any{"ok": true})
+		return
+
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "messages":
 		s, ok := f.sessions[rest[1]]
 		if !ok {
@@ -180,6 +189,15 @@ func (f *fakeCrush) sessIDs() []string {
 	for id := range f.sessions {
 		out = append(out, id)
 	}
+	return out
+}
+
+// answeredSnapshot 返回已自动作答的 question 批次。
+func (f *fakeCrush) answeredSnapshot() []crushapi.QuestionAnswer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]crushapi.QuestionAnswer, len(f.answered))
+	copy(out, f.answered)
 	return out
 }
 

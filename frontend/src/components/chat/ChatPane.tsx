@@ -301,6 +301,11 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
   const askCollapsed = (p: PermissionPayload) => p.tool_name === "AskUserQuestion" && collapsedAsks[p.request_id] === true;
   const collapsedPending = pending.filter(askCollapsed);
   const overlayPending = pending.filter((p) => !askCollapsed(p));
+  // 当前会话待答的模型提问（crush 的 question_batch_request）。与审批卡是两条
+  // 独立通道：question 存在 `questions[sid]` 而不是 `perms[sid]`。必须单独判空，
+  // 否则「只有提问、没有权限卡」时下面 `overlayPending.length > 0` 的浮层容器
+  // 整块不渲染，QuestionPanel 永远不弹。
+  const activeQuestions = activeId ? (questions[activeId] ?? []) : [];
 
   const handleReply = (
     perm: PermissionPayload,
@@ -799,7 +804,7 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
             **收起成一行标题的提问除外**（`collapsedPending`，下面单独渲染）：浮层不占
             高度，卡片收得再矮，被压在下面的那几行正文照样看不见——而「收起先读上面那段」
             正是这个动作的目的。收起态的卡片改成一枚正文流里的贴底横条。 */}
-        {overlayPending.length > 0 && (
+        {(overlayPending.length > 0 || activeQuestions.length > 0) && (
           <div className="pointer-events-none absolute inset-x-0 bottom-full z-20 px-3 pb-2 md:px-6">
             <div className="dsh-scroll mx-auto max-h-[64dvh] w-full max-w-[820px] overflow-y-auto">
               {/* 审批卡里的文件路径也要能点开（`Read` / `Edit` / `Write` 的审批就是
@@ -824,7 +829,7 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
                     <PermissionPanel key={p.request_id} perm={p} onReply={(opts) => handleReply(p, opts)} />
                   ),
                 )}
-                {(activeId ? (questions[activeId] ?? []) : []).map((q) => (
+                {activeQuestions.map((q) => (
                   <QuestionPanel
                     key={q.request_id}
                     question={q}

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"ccrush/internal/crushapi"
+	"ccrush/internal/schedule"
 )
 
 var (
@@ -67,6 +68,12 @@ type app struct {
 	// im 是 IM 消息桥（把 IM 入站消息交给 crush 的 agent，再把回复送回去）。
 	// 走的是 crush 的 session API，不是 MCP——理由见 im_bridge.go 顶部注释。
 	im *imBridge
+
+	// 自动化任务：schedStore 读写 schedules.json，sched 是调度循环，
+	// schedRun 提供「到期 → 投进哪个会话」的投递动作。见 schedule_run.go。
+	schedStore *schedule.Store
+	sched      *schedule.Runner
+	schedRun   *scheduleRunner
 
 	// engine 托管 crush 引擎子进程（起/停/看护）。为 nil 表示本进程不管引擎。
 	// 为什么引擎归这里管，见 engine.go 顶部注释。
@@ -152,6 +159,17 @@ func main() {
 	// 一上来就起轮询只会刷错误日志。
 	a.im = newIMBridge(a, newIMSessionStore(dataDir))
 	a.im.Restore()
+	// 自动化任务：任务清单落在 dataDir/schedules.json（升级/卸载都不丢，
+	// 因为它随 -data 指向共享配置目录，见 template/cmd/common）。
+	// 只构造、不启动——调度循环要等 bg 就绪后再拉起（见下）。
+	// 文件损坏时 Open 返回错误：这里只记日志、把功能停用（handlers 回 503），
+	// 绝不清空用户任务，更不能让整个面板起不来。
+	if store, err := schedule.Open(filepath.Join(dataDir, "schedules.json")); err != nil {
+		log.Printf("自动化任务已停用（读取 schedules.json 失败）：%v", err)
+	} else {
+		a.schedStore = store
+		a.schedRun = newScheduleRunner(a)
+	}
 	// 引擎托管：起/停/看护 crush 子进程。二进制或本机地址缺一个就不托管，
 	// 那时行为与旧版一致（只连外部引擎），见 engine.go 顶部注释。
 	a.engine = newEngineManager(a, *flagCrushBin)
@@ -180,6 +198,16 @@ func main() {
 	defer bgCancel()
 	go a.engine.ensureEngine(bg)
 	go a.engine.watchdog(bg)
+
+	// 自动化任务的调度循环：跟着 bg 起停（bgCancel 一调，Start 里的 select 就返回）。
+	// 启动即补投一次停机期间到期的任务。引擎此时可能还没好——投递会把「不可达」
+	// 当临时故障上报，runner 不记账，下一轮（30s）再试，不会因此丢掉一次性任务。
+	if a.schedStore != nil {
+		a.sched = schedule.NewRunner(a.schedStore, a.schedRun.deliver, nil)
+		go a.sched.Start(bg)
+	} else {
+		log.Printf("自动化任务不可用：schedules.json 读取失败")
+	}
 
 	// 收到 TERM 时先停引擎再退：不然 ccrush 被 `cmd/main stop` 收掉之后，
 	// 引擎会留成孤儿（Setpgid 已让它脱离本进程组，不会被一起打）。
@@ -425,6 +453,15 @@ func (a *app) routes(mux *http.ServeMux) {
 	// Ed25519）。少一层鉴权不等于少一层校验。
 	mux.HandleFunc("/api/im/hook/", a.handleIMHook)
 	mux.HandleFunc("/ws", g(a.handleWS))
+
+	// 自动化任务：列表/增删改一体（handleSchedules 内部按 method 分派），
+	// 外加动作与投递记录两个子路径。三条都**必须**套 g()——本项目鉴权是逐条
+	// 路由手写包装的，漏一条就是公开接口（schedule_route_test 用源码文本钉住这点）。
+	// 也不能进下面的 503 占位表：否则 /api/schedules 会掉到末尾的 handleStatic，
+	// 返回 index.html + 200，前端把 HTML 当空列表，表现成「一个任务都没有」而非报错。
+	mux.HandleFunc("/api/schedules", g(a.handleSchedules))
+	mux.HandleFunc("/api/schedules/action", g(a.handleScheduleAction))
+	mux.HandleFunc("/api/schedules/deliveries", g(a.handleScheduleDeliveries))
 
 	// 未实现但前端可容忍的接口：503 + 中文提示（前端会静默/局部降级）
 	for _, p := range []string{

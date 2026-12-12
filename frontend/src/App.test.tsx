@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor, act } from "@testing-library/react";
 import App from "./App";
+import { apiFetch } from "./lib/runtime";
 import { useAppStore } from "./store/useAppStore";
 
 // 首屏加载态（`info` 还没回来）只有一句话 + 三颗点。
@@ -37,5 +38,34 @@ describe("首屏加载态", () => {
     expect(dotClasses).toContain("left-full");
     // 与文字垂直居中对齐。
     expect(dotClasses).toContain("inset-y-0");
+  });
+});
+
+// 登录态失效的可见性：以前只在「首屏拉配置就 401」时才弹登录页，运行中（令牌
+// 过期 / 被改密码）的 401 是静默的——界面停在旧数据上，用户不知道要重新登录。
+// 现在请求层收到 401 会广播，App 立即切到登录页。
+describe("运行中登录态失效", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("请求层回 401 时立即弹登录页，而不是静默停在错误页", async () => {
+    // 先让首屏落到「无法连接服务」（bootstrap 的 fetch 直接失败，不会再卡在加载态）。
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new TypeError("offline");
+    }));
+    useAppStore.setState({ info: null, settings: null, loading: false, error: null });
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("无法连接服务")).toBeInTheDocument());
+
+    // 模拟运行中某个已鉴权请求收到 401：请求层广播 → App 切登录页。
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 })));
+    await act(async () => {
+      await apiFetch("/api/conversations").catch(() => {});
+    });
+
+    await waitFor(() => expect(screen.queryByText("无法连接服务")).toBeNull());
+    // TokenGate 的标题（“访问受密码保护”）。
+    expect(screen.getByText(/访问受密码保护|Password protected/)).toBeInTheDocument();
   });
 });

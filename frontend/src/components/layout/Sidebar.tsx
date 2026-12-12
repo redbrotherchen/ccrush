@@ -82,7 +82,7 @@ interface Props {
   onOpenSettings: () => void;
   onAddWorkspace: () => void;
   /**
-   * 打开功能区对应的整页视图（插件 / MCP / 技能中心 / 自动化任务 / 历史记录）。
+   * 打开功能区对应的整页视图（技能中心 / 自动化任务）。
    * 同一个入口再点一次由上层切成「回到对话」。
    */
   onOpenFeature: (feature: FeatureKey) => void;
@@ -329,13 +329,15 @@ export function Sidebar({ onClose, collapsed = false, onToggleCollapse, onOpenSe
 
   const archivedCount = conversations.filter((c) => c.archived).length;
 
-  // 功能区入口（对齐 DSH）：模型 / 插件 / MCP / 技能中心 / 自动化任务 / 历史记录。
+  // 功能区入口：技能中心 / 自动化任务。
   // 每一项都能从「更多」里取消固定，取消后同时从展开态与收起态消失。
-  // crush 版只保留「技能中心」：条目读的是 crush 自己的技能加载路径
-  // （~/.config/crush/skills 等），claude 专有的 模型/插件/MCP/自动化/历史
-  // 入口已裁掉。
+  // 技能读的是 crush 自己的加载路径（~/.config/crush/skills 等），自动化任务由
+  // ccrush 后端的 /api/schedules 驱动、按工作区路径投递到 crush 引擎。
+  // MCP 与历史不在侧栏：前者在「设置 → 运行时」里管理（RuntimeSettings），
+  // 后者的整页视图依赖 claude 的 jsonl/--resume，crush 版不提供。
   const featureEntries: FeatureEntry[] = [
     { key: "skills", label: t("技能中心", "Skills"), icon: (size) => <IconWrench size={size} />, onClick: () => onOpenFeature("skills") },
+    { key: "schedules", label: t("自动化任务", "Automation"), icon: (size) => <IconClock size={size} />, onClick: () => onOpenFeature("schedules") },
   ];
 
   const visibleFeatures = featureEntries.filter((f) => !hiddenFeatures.has(f.key));
@@ -993,7 +995,7 @@ export function Sidebar({ onClose, collapsed = false, onToggleCollapse, onOpenSe
               <button
                 type="button"
                 onClick={() => void archiveConversation(c.id, !c.archived)}
-                // 已归档的行这颗是「取消归档」，用主题色与灰色的「归档」区分（与历史记录页一致）。
+                // 已归档的行这颗是「取消归档」，用主题色与灰色的「归档」区分。
                 className={`hidden rounded-md p-1 transition md:inline-flex ${
                   c.archived ? "text-brand hover:bg-brand/10" : "text-muted hover:bg-black/5 hover:text-ink"
                 }`}
@@ -1178,7 +1180,7 @@ export function Sidebar({ onClose, collapsed = false, onToggleCollapse, onOpenSe
 
   /**
    * 归档。**这里不弹确认框**：有活在跑时由 `store.archiveConversation` 自己问
-   * （本机状态判一遍、后端 409 再兜一层），三个入口（行内按钮、菜单、历史记录页）
+   * （本机状态判一遍、后端 409 再兜一层），两个入口（行内按钮、菜单右键）
    * 共用同一份文案，免得哪天只改了其中一处。
    */
   const askArchive = (c: ConversationInfo) => {

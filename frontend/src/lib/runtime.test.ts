@@ -3,10 +3,12 @@ import {
   API_OFFLINE_MESSAGE,
   API_TIMEOUT_MESSAGE,
   AccessError,
+  ApiError,
   apiFetch,
   apiUrl,
   getToken,
   loginAccess,
+  onAuthExpired,
   runtimeBase,
   setToken,
   wsUrl,
@@ -177,5 +179,59 @@ describe("apiFetch 的超时与断线", () => {
     setBase(null);
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })));
     await expect(apiFetch<{ ok: boolean }>("/api/health")).resolves.toEqual({ ok: true });
+  });
+});
+
+// 运行中登录态失效：任何已鉴权请求回 401 都要广播一次，让 App 切到登录页，
+// 而不是停在旧数据上「静默」失败（用户根本不知道要重新登录）。
+describe("apiFetch 的 401 广播（运行中登录态失效）", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    setBase(null);
+  });
+
+  it("401 触发 onAuthExpired", async () => {
+    setBase(null);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 })),
+    );
+    const fired = vi.fn();
+    const off = onAuthExpired(fired);
+    try {
+      await expect(apiFetch("/api/conversations")).rejects.toBeInstanceOf(ApiError);
+      expect(fired).toHaveBeenCalledTimes(1);
+    } finally {
+      off();
+    }
+  });
+
+  it("非 401 的失败不广播（后端报错不是登录失效）", async () => {
+    setBase(null);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "boom" }), { status: 500 })),
+    );
+    const fired = vi.fn();
+    const off = onAuthExpired(fired);
+    try {
+      await expect(apiFetch("/api/conversations")).rejects.toBeInstanceOf(ApiError);
+      expect(fired).not.toHaveBeenCalled();
+    } finally {
+      off();
+    }
+  });
+
+  it("退订后不再收到广播", async () => {
+    setBase(null);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 })),
+    );
+    const fired = vi.fn();
+    const off = onAuthExpired(fired);
+    off();
+    await expect(apiFetch("/api/info")).rejects.toBeInstanceOf(ApiError);
+    expect(fired).not.toHaveBeenCalled();
   });
 });

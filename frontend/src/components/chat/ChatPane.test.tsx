@@ -402,6 +402,45 @@ describe("ChatPane 模型提问的收起", () => {
   });
 });
 
+describe("ChatPane crush 模型提问（question 通道）", () => {
+  // 回归：crush 的 question_batch_request 存在 `questions[sid]`，与走 `perms`
+  // 的审批卡是两条通道。曾经 QuestionPanel 被嵌在 `overlayPending.length > 0`
+  // 的浮层里，导致「只有提问、没有权限卡」时整块不渲染、卡片永不弹出。
+  function setupQuestion() {
+    setup("c1", [conv({ messages: 2 })], [session("c1")]);
+    act(() => {
+      useAppStore.setState({
+        perms: {},
+        questions: {
+          c1: [
+            {
+              request_id: "qb-1",
+              session_id: "c1",
+              questions: [
+                {
+                  id: "q1",
+                  type: "single_choice",
+                  question: "红色还是蓝色？",
+                  choices: [
+                    { id: "red", label: "红色" },
+                    { id: "blue", label: "蓝色" },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      } as never);
+    });
+  }
+
+  it("没有权限卡、只有 question 时也渲染提问卡", () => {
+    setupQuestion();
+    expect(screen.getByText("红色还是蓝色？")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "提交答案" })).toBeInTheDocument();
+  });
+});
+
 describe("ChatPane 跨提供商切模型", () => {
   // 地址与密钥在进程启动时固定：换提供商必须重启进程（同一对话 id），
   // 而重启会中断正在跑的一轮，所以选择之前要二次确认。

@@ -56,6 +56,26 @@ export function setToken(token: string): void {
   }
 }
 
+// ── 鉴权失效的全局广播 ─────────────────────────────────────────────────────
+//
+// 登录令牌过期 / 被改密码后，后端对所有带鉴权的请求回 401。若只让调用方各自
+// catch，界面会「静默」：会话停在旧数据、按钮点了没反应，用户根本不知道要重新
+// 登录。所以在请求层统一广播一次，由 App（唯一能盖住整页的地方）切到登录页。
+
+const authExpiredListeners = new Set<() => void>();
+
+/** 订阅「鉴权失效」（请求层收到 401）。返回退订函数。 */
+export function onAuthExpired(fn: () => void): () => void {
+  authExpiredListeners.add(fn);
+  return () => {
+    authExpiredListeners.delete(fn);
+  };
+}
+
+function notifyAuthExpired(): void {
+  for (const fn of authExpiredListeners) fn();
+}
+
 /** 登录失败的分类错误：401=密码错，409=端口访问未开启，其余看后端原因。 */
 export class AccessError extends Error {
   readonly status: number;
@@ -178,6 +198,7 @@ export async function apiFetch<T>(path: string, init: ApiInit = {}): Promise<T> 
     body = text;
   }
   if (!res.ok) {
+    if (res.status === 401) notifyAuthExpired();
     const msg =
       body && typeof body === "object" && "error" in body
         ? String((body as Record<string, unknown>).error)
@@ -199,6 +220,7 @@ export async function apiFetchBytes(path: string, signal?: AbortSignal): Promise
   if (token) headers.set("Authorization", `Bearer ${token}`);
   const res = await fetch(apiUrl(path), { headers, signal, cache: "no-store" });
   if (!res.ok) {
+    if (res.status === 401) notifyAuthExpired();
     let message = `HTTP ${res.status}`;
     try {
       const body = (await res.json()) as { error?: unknown };
