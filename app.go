@@ -61,6 +61,40 @@ func (a *app) workspace(ctx context.Context) (string, string, error) {
 	return ws.ID, ws.Path, nil
 }
 
+// workspaceForSession 找到一条会话真正所在的工作区，返回 (wsID, wsPath)。
+//
+// 为什么需要它：`workspace()` 返回的是「当前 preferred 工作区」，但一条会话
+// 可能属于别的工作区（用户切过工作区、或引擎重启后 preferred 变了）。用
+// preferred 的 wsID 去 GetSession(sid) 会 404，忙闲被兜成 ready，界面表现为
+// 「重开页面显示已完成、后台还在跑」。
+//
+// 先试 preferred——绝大多数情况一次命中，与原来开销相同；失败再遍历所有工作区
+// 找含这条会话的那个。都找不到时回落到 preferred（会话真不存在，保持原行为）。
+func (a *app) workspaceForSession(ctx context.Context, sid string) (string, string, error) {
+	if sid == "" {
+		return a.workspace(ctx)
+	}
+	prefID, prefPath, perr := a.workspace(ctx)
+	if perr == nil {
+		if _, err := a.crush.GetSession(ctx, prefID, sid); err == nil {
+			return prefID, prefPath, nil
+		}
+	}
+	list, err := a.crush.ListWorkspaces(ctx)
+	if err != nil {
+		return prefID, prefPath, perr
+	}
+	for _, ws := range list {
+		if ws.ID == prefID || ws.ID == "" {
+			continue
+		}
+		if _, e := a.crush.GetSession(ctx, ws.ID, sid); e == nil {
+			return ws.ID, ws.Path, nil
+		}
+	}
+	return prefID, prefPath, perr
+}
+
 // pickWorkspace 按优先级在列表里找 path 完全相等的工作区。
 // 候选依次是：-workspace 启动参数 → 上次记录的 path → 进程内缓存。
 func pickWorkspace(list []crushapi.Workspace, cands []string) (crushapi.Workspace, bool) {

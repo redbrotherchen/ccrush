@@ -862,7 +862,10 @@ func (s *sessState) sendSnapshot(c *wsConn) {
 	defer cancel()
 	a := s.h.app
 
-	wsID, wsPath, err := a.workspace(ctx)
+	// 按会话真正所在的工作区取，而不是 preferred：会话不在 preferred 时用
+	// preferred 的 wsID 查 GetSession 会 404，忙闲被兜成 ready——正是「手机端
+	// 重开页面显示已完成、后台还在跑」的根因。
+	wsID, wsPath, err := a.workspaceForSession(ctx, s.sid)
 	if err == nil {
 		s.mu.Lock()
 		s.wsID = wsID
