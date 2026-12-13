@@ -146,16 +146,29 @@ export interface ApiInit extends RequestInit {
   timeoutMs?: number;
 }
 
-/** 默认请求上限：所有接口都在毫秒级回，30 秒已经是很宽的兜底。 */
-export const DEFAULT_API_TIMEOUT_MS = 60_000;
+/**
+ * 默认请求上限：所有接口都在毫秒级回，30 秒已经是很宽的兜底。
+ *
+ * 曾经因为「切模型在手机上超时」把这里调到 60s（commit 2dd5996）——那是**修错了位置**：
+ * 真正的病因是 WebView 发不出 PATCH 的请求体（见下面 degradeUnsupportedMethod），
+ * 跟弱网无关，调大超时只会让用户多等 30 秒才看到失败。已改回 30s。
+ *
+ * 需要更久的调用自己传 `timeoutMs`（例如微信扫码的长轮询要 40s，服务端会挂起约
+ * 30s 才返回）。
+ */
+export const DEFAULT_API_TIMEOUT_MS = 30_000;
 
 /**
- * 把 PATCH / PUT 降级成 POST（只对后端同时支持这两种方法的接口）。
+ * 把 PATCH 降级成 POST（只对后端同时支持这两种方法的接口）。
  *
- * 为什么必须做：**老 WebKit / X5 内核的 WebView 对 PATCH、PUT 的请求体支持有缺陷**，
+ * 为什么必须做：**老 WebKit / X5 内核的 WebView 对 PATCH 的请求体支持有缺陷**，
  * 请求会发出、但 body 送不出去。服务端的表现是 `json.NewDecoder(r.Body).Decode`
  * 一直等到客户端放弃（实测 iPhone 上精确卡 60s / 120s），最后按「请求体格式错误」
  * 回 400。前端看到的只是一次普通超时，用户看到的是「点了没反应，过一会弹个提示」。
+ *
+ * **PUT 不受影响**：同一台 iPhone 上 `PUT /api/skills/doc` 未做降级时返回
+ * `200 dur=25ms`，主题切换（`PUT /api/runtime/theme`）也正常。PUT 一起降级只是
+ * 保守冗余，真正失效的方法只有 PATCH。
  *
  * 实测证据（access 日志，2026-12-13）：
  *   access PATCH /api/conversations status=400 dur=1m0.004s ua="iPhone …AppleWebKit/601.1.46"
