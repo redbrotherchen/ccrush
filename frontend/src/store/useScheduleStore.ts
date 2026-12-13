@@ -61,8 +61,12 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
     set({ saving: true });
     try {
       const body = JSON.stringify(draft);
+      // 更新用 POST + `?op=update` 而不是 PATCH：微信/App 内置的老 WebKit WebView
+      // 发不出 PATCH 的请求体（头到了、body 丢失，服务端会阻塞到客户端超时），
+      // 手机上表现为「保存了但没生效」。后端 handleSchedules 的 POST 分支见 `op=update`
+      // 会走 updateSchedule，没这个标记才按新建处理，语义不会混。
       const saved = draft.id
-        ? await apiFetch<ScheduleTask>("/api/schedules", { method: "PATCH", body })
+        ? await apiFetch<ScheduleTask>("/api/schedules?op=update", { method: "POST", body })
         : await apiFetch<ScheduleTask>("/api/schedules", { method: "POST", body });
       await get().load();
       return saved;

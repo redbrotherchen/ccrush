@@ -298,7 +298,11 @@ func (a *app) handleSkillDoc(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		a.skillRead(w, r)
-	case http.MethodPut:
+	case http.MethodPut, http.MethodPost:
+		// POST 是 PUT 的别名，同一份写入逻辑。
+		// 存在理由：微信/App 内置的老 WebKit WebView 发不出 PATCH/PUT 的请求体
+		// （请求头到了、body 丢失，服务端会一直阻塞在 Decode 上直到客户端超时），
+		// 前端在 lib/runtime.ts 的 degradeUnsupportedMethod 里把这类写请求换成 POST。
 		a.skillWrite(w, r)
 	case http.MethodDelete:
 		a.skillDelete(w, r)

@@ -165,15 +165,24 @@ export const DEFAULT_API_TIMEOUT_MS = 60_000;
  * 版本号，一直被沿用），正是这批内核。POST 是表单时代就有的方法，任何内核都正常支持。
  *
  * 只对**确认接受 POST 别名**的接口降级，不能全局降级：像 `/api/schedules` 的 POST
- * 是「新建任务」、PATCH 才是「更新」，无脑换方法会变成建出重复任务。
+ * 是「新建任务」、PATCH 才是「更新」，无脑换方法会变成建出重复任务（那条单独用
+ * `?op=update` 显式分流，见 useScheduleStore）。
+ *
+ * 名单里每一条都在后端有对应依据（`case http.MethodPut, http.MethodPost` 或
+ * `case http.MethodPatch, http.MethodPost`），新增前务必先去后端确认，别照抄。
  */
 function degradeUnsupportedMethod(path: string, method: string | undefined): string | undefined {
   const m = (method ?? "").toUpperCase();
   if (m !== "PATCH" && m !== "PUT") return method;
-  // 这两条在 rest.go 里都是 `case http.MethodPatch, http.MethodPost` /
-  // `case http.MethodPut, http.MethodPost`，同一份 handler，语义完全相同。
-  if (path.startsWith("/api/conversations") || path.startsWith("/api/settings")) return "POST";
-  return method;
+  const aliased = [
+    "/api/conversations", // rest.go: case MethodPatch, MethodPost
+    "/api/settings", // rest.go: case MethodPut, MethodPost
+    "/api/security", // security.go: case MethodPut, MethodPost
+    "/api/runtime/theme", // runtime.go handleRuntimeTheme: case MethodPut, MethodPost
+    "/api/runtime/config", // runtime.go handleRuntimeConfig: case MethodPut, MethodPost
+    "/api/skills/doc", // skills.go handleSkillDoc: case MethodPut, MethodPost
+  ];
+  return aliased.some((p) => path.startsWith(p)) ? "POST" : method;
 }
 
 /** 给调用方用的超时文案，测试与错误分类共用。 */

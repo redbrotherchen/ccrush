@@ -45,6 +45,14 @@ func (a *app) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		a.listSchedules(w)
 	case http.MethodPost:
+		// POST 本来就表示「新建」，但老 WebView 发不出 PATCH 的请求体（见
+		// lib/runtime.ts 的 degradeUnsupportedMethod），而 PATCH 才是「更新」。
+		// 两者语义不同、不能混用，所以更新的降级路径用 `?op=update` 显式声明意图：
+		// 无标记仍按新建处理，老客户端的行为不受影响。
+		if r.URL.Query().Get("op") == "update" {
+			a.updateSchedule(w, r)
+			return
+		}
 		a.createSchedule(w, r)
 	case http.MethodPatch:
 		a.updateSchedule(w, r)
