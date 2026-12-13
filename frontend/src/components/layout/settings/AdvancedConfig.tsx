@@ -323,6 +323,7 @@ export function AdvancedConfig() {
             return (
               <SettingRow
                 key={item.key}
+                stacked
                 title={label ? t(label.zh, label.en) : item.key}
                 desc={
                   <>
