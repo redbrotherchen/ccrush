@@ -188,7 +188,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *flagBind,
-		Handler:           mux,
+		Handler:           withAccessLog(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

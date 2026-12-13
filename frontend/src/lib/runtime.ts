@@ -149,6 +149,33 @@ export interface ApiInit extends RequestInit {
 /** 默认请求上限：所有接口都在毫秒级回，30 秒已经是很宽的兜底。 */
 export const DEFAULT_API_TIMEOUT_MS = 60_000;
 
+/**
+ * 把 PATCH / PUT 降级成 POST（只对后端同时支持这两种方法的接口）。
+ *
+ * 为什么必须做：**老 WebKit / X5 内核的 WebView 对 PATCH、PUT 的请求体支持有缺陷**，
+ * 请求会发出、但 body 送不出去。服务端的表现是 `json.NewDecoder(r.Body).Decode`
+ * 一直等到客户端放弃（实测 iPhone 上精确卡 60s / 120s），最后按「请求体格式错误」
+ * 回 400。前端看到的只是一次普通超时，用户看到的是「点了没反应，过一会弹个提示」。
+ *
+ * 实测证据（access 日志，2026-12-13）：
+ *   access PATCH /api/conversations status=400 dur=1m0.004s ua="iPhone …AppleWebKit/601.1.46"
+ * 桌面 Chrome 同一条路径 `status=200 dur=10ms`，所以这不是后端问题。
+ *
+ * 微信内置浏览器、部分 App WebView 的 UA 里带 `AppleWebKit/601.1.46`（iOS 9 时代的
+ * 版本号，一直被沿用），正是这批内核。POST 是表单时代就有的方法，任何内核都正常支持。
+ *
+ * 只对**确认接受 POST 别名**的接口降级，不能全局降级：像 `/api/schedules` 的 POST
+ * 是「新建任务」、PATCH 才是「更新」，无脑换方法会变成建出重复任务。
+ */
+function degradeUnsupportedMethod(path: string, method: string | undefined): string | undefined {
+  const m = (method ?? "").toUpperCase();
+  if (m !== "PATCH" && m !== "PUT") return method;
+  // 这两条在 rest.go 里都是 `case http.MethodPatch, http.MethodPost` /
+  // `case http.MethodPut, http.MethodPost`，同一份 handler，语义完全相同。
+  if (path.startsWith("/api/conversations") || path.startsWith("/api/settings")) return "POST";
+  return method;
+}
+
 /** 给调用方用的超时文案，测试与错误分类共用。 */
 export const API_TIMEOUT_MESSAGE = "请求超时：后端在限定时间内没有响应";
 
@@ -181,7 +208,8 @@ export async function apiFetch<T>(path: string, init: ApiInit = {}): Promise<T> 
   const signal = withTimeout(timeoutMs, callerSignal);
   let res: Response;
   try {
-    res = await fetch(apiUrl(path), { ...rest, headers, signal });
+    // method 过一层降级：老 WebView 发不出 PATCH/PUT 的请求体（见 degradeUnsupportedMethod）。
+    res = await fetch(apiUrl(path), { ...rest, method: degradeUnsupportedMethod(path, rest.method), headers, signal });
   } catch (e) {
     if (signal.aborted) {
       // 调用方自己取消（切页、新查询覆盖旧的）不该报成后端故障。
