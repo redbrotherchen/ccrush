@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -224,10 +225,32 @@ func main() {
 		_ = srv.Shutdown(shutdown)
 	}()
 
-	log.Printf("ccrush listening on http://%s (crush: %s, web: %s, auth: %v)", *flagBind, *flagCrush, a.webDir, !*flagNoAuth)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	ln, err := listenForBind(*flagBind)
+	if err != nil {
 		log.Fatal(err)
 	}
+	log.Printf("ccrush listening on http://%s (crush: %s, web: %s, auth: %v)", *flagBind, *flagCrush, a.webDir, !*flagNoAuth)
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
+
+// listenForBind 按绑定地址选监听族：默认只监听 IPv4。
+//
+// Go 的 net.Listen("tcp", "0.0.0.0:port") 会把 0.0.0.0 当 unspecified wildcard，
+// 在 Linux 上走 AF_INET6 双栈监听（:::port）——IPv6 也跟着开口，应用商店审核
+// 要求默认关闭。这里显式按 host 选 tcp4/tcp6：IPv4 地址（含 0.0.0.0 与空 host）
+// 只绑 IPv4；只有显式写了 IPv6 地址（[::]:port、[::1]:port）才绑 IPv6。
+func listenForBind(addr string) (net.Listener, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	network := "tcp4"
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		network = "tcp6"
+	}
+	return net.Listen(network, addr)
 }
 
 func (a *app) statePath() string { return filepath.Join(a.data, "state.json") }
