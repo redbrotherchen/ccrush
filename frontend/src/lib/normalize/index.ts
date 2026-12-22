@@ -9,7 +9,7 @@
 
 import { isInjectedUserRow } from "../continuation";
 import type { Item } from "../model";
-import { goalRowWorthShowing, goalStatusOf, isTaskNotification, queuedCommandOf } from "../transcriptRows";
+import { isTaskNotification, queuedCommandOf } from "../transcriptRows";
 import type { UsageSnapshot } from "../usage";
 import { asRecord, nextId, seqOf } from "./raw";
 import { applyAssistant, type ApplyOptions } from "./assistant";
@@ -91,33 +91,7 @@ export function applyCLI(
    */
   if (m.type === "attachment") {
     const queued = queuedCommandOf(m);
-    if (!queued) {
-      /**
-       * `/goal` 的目标状态（`attachment/goal_status`）——**同一条路径再分一次**。
-       *
-       * 它不是插话，但同样只以 attachment 的形式出现。**只画判定结果**（未达成 /
-       * 达成 / 不可能达成）：`sentinel` 那条是「设 / 清目标」的回执，条件原文已经在
-       * 用户那条 `/goal …` 气泡里（见 `applyUser` 的还原分支），再画一条就是同一句话
-       * 说两遍（实测截图报的正是横幅与气泡并排重复）。CLI 自己的 TUI 也是
-       * `if(a.sentinel){return null}`。
-       *
-       * **来源是磁盘转录**：stream-json 不下发 attachment（实测 2.1.337，见
-       * `transcriptRows.goalStatusOf` 的注释）。打开对话时走这里（整份回放）；回合
-       * 结束时由 `lib/transcript.tailGoalItems` 单独补一次，所以不必刷新页面。
-       */
-      const goal = goalStatusOf(m);
-      if (!goal || !goalRowWorthShowing(goal)) return items;
-      return [
-        ...items,
-        {
-          id: nextId(),
-          seq: seqOf(items),
-          ts: at,
-          kind: "goal",
-          ...goal,
-        },
-      ];
-    }
+    if (!queued) return items;
     // **后台子代理的通知也走这条 attachment 形态**（实测 2.1.337）：`run_in_background`
     // 的 Agent，其结论只以 `attachment/queued_command` 的**字符串 prompt** 落盘，而且
     // 转录里**没有**对应的 user 行。回放时必须交给 `applyTaskNotification` 折进卡片，

@@ -197,7 +197,6 @@ const COMMAND_LABELS: Record<string, string> = {
   reset: "清空当前会话",
   compact: "压缩对话上下文",
   autocompact: "配置自动压缩上下文",
-  context: "查看上下文占用",
   rename: "重命名当前会话",
   branch: "从当前对话分出新分支",
   fork: "复制到后台新会话继续",
@@ -212,7 +211,6 @@ const COMMAND_LABELS: Record<string, string> = {
   exit: "退出会话",
   help: "查看帮助",
   status: "查看会话状态",
-  usage: "查看用量",
   cost: "查看用量与花费",
   stats: "查看用量统计",
   "release-notes": "查看更新日志",
@@ -320,7 +318,6 @@ const COMMAND_LABELS: Record<string, string> = {
   "list-agents": "列出子代理",
   subtask: "派一个子任务给子代理",
   tasks: "查看后台任务",
-  goal: "设置持续目标",
   doctor: "环境自检",
   checkup: "环境自检",
 
@@ -382,9 +379,6 @@ export function commandDescription(name: string, description: string | undefined
  */
 const COMMAND_SHORT: Record<string, string> = {
   compact: "压缩",
-  context: "上下文",
-  usage: "用量",
-  goal: "目标",
 };
 
 /** 菜单行首的中文短名；没收录或界面是英文时返回空串，调用方据此不画。 */

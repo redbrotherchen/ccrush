@@ -70,19 +70,18 @@ export function applySystem(items: Item[], m: Raw, at: number): Item[] {
 
   // Stop hook 的汇总：整条只有结构化字段，`hookErrors` 非空才值得说。
   //
-  // **绝大多数是 `/goal` 的判定器**（实测 2.1.337：全库 8 次带错误的
-  // `stop_hook_summary` 全在设了目标的会话里）。判定器是个小模型，要求它只回
+  // 实测 2.1.337：全库 8 次带错误的 `stop_hook_summary` 全来自 prompt Stop hook 的
+  // 判定器——那个小模型被要求只回
   // `{"ok": bool, "reason": str}`；它回了别的（空、散文、截断的 JSON），CLI 就会依次
   // 换模型重试（`tengu_hook_next_model`），全都失败才落到这里。
   //
-  // 但**不能断言「一定是 goal」**：`/goal` 注册的就是一条普通的
-  // `{type:"prompt", prompt:条件}` Stop hook（CLI 的 `n9a`），用户自己在 settings 里
-  // 配的 prompt hook 形态完全相同、也会落进这条汇总。所以措辞说「停止检查」而不是
-  // 「目标判定」，只在能确定是 goal 时才提目标。
+  // 这是**任何 prompt Stop hook** 的汇总，不特指某一条：用户自己在 settings 里配的
+  // prompt hook 形态完全相同、也会落进这里。所以措辞说「停止检查」而不是「目标判定」。
+  //  （`/goal` 曾注册过一条这样的 hook，那个命令已从本部署删掉。）
   //
   // 也不能把原文摊给用户：`Schema validation failed: [{"expected": "boolean",
   // "code": "invalid_type", "path": ["ok"], …}]` 是 zod 的内部结构，用户读到只会
-  // 以为 ccweb 坏了。要如实说的是三件事——**哪个环节失败、这一轮会怎样、怎么办**。
+  // 以为 ccweb 坏了。要如实说的是：**哪个环节失败、这一轮会怎样、接下来会怎样**。
   // 原始报错留在 `title` 里（排查时要看得到），正文只给一句人话。
   if (m.subtype === "stop_hook_summary") {
     const errors = Array.isArray(m.hookErrors) ? m.hookErrors.filter((e) => typeof e === "string") : [];
@@ -91,11 +90,10 @@ export function applySystem(items: Item[], m: Raw, at: number): Item[] {
     // 判定模型回的不是它要的那个 JSON：这是唯一一种「hook 自己坏了」的形态，
     // 其余（超时、上游 429）都是环境问题，照原文说更准。
     const verdictBroken = errors.some((e) => /JSON validation failed|Schema validation failed/i.test(e));
-    // 判定失败在 CLI 里是 `{kind:"retry", cause:"goal_check"}`：自动退避重试，目标
-    // **不会**因此被清掉（清掉只有 `failed:true` 那条「不可能达成」）。
+    // 判定失败在 CLI 里是 `{kind:"retry", cause:"goal_check"}`：自动退避重试。
     const text = verdictBroken
       ? "停止检查失败：判定模型没有返回合法的 JSON，这一轮的条件检查没有生效（CLI 已自动换模型重试过）。" +
-        "设置的目标不会因此丢失，下一轮会再试；如果反复出现，说明当前提供商的模型不适合做判定，可以 /goal clear 后手动继续。"
+        "下一轮会再试；如果反复出现，说明当前提供商的模型不适合做判定。"
       : `Stop hook 出错：${raw}`;
     return pushSystem(items, at, "stop_hook_summary", text, verdictBroken ? raw : undefined);
   }

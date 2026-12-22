@@ -18,19 +18,14 @@ import type { CommandInfo } from "../transport/types";
  * 不该在这里重复出现：模型与推理档位有胶囊、改名有自动标题、MCP / 配置 / 插件
  * 有设置页。两处入口必然漂移（同 `commandKind` 那条注释的道理）。
  *
- * 入选的都是**日常会用、且界面上没有等价入口**的内置指令。前三条还额外满足
- * 「CLI 本地处理」（实测不发模型请求、不写磁盘、不换会话 id、不改 manager 的 meta）：
- *   - `compact`：压缩上下文。长对话必需；自动压缩只在阈值触发，手动这一档不可替代。
- *   - `context`：上下文占用**归因**（系统提示 / 工具 / MCP / 技能 / 记忆文件各多少）。
- *     底栏那个用量只给总数，回答不了「技能在偷我多少上下文」「AGENTS.md 到底加载了没」。
- *   - `usage`：会话花费与时长，CLI 是唯一可靠来源。
- *   - `goal`：**这一条不是本地处理**——它是会话级 Stop hook，每轮结束由另一个小模型
- *     判定条件满足没有（会真的发请求、花 token）。收它的理由只有一条：**界面上没有
- *     等价入口**，而它是「让 Claude 一直干到做完」的唯一开关（自动化的连续执行全靠它）。
- *     它的状态在 `attachment/goal_status` 里，前端已接（`GoalItem` / `GoalRow`）——
- *     **没有那份渲染时不要把它加回来**：那会变成「按下去之后状态永远看不见」。
- *     判据放宽这一条的代价是它比其他三条贵——知道这一点就够了，界面上不再加提示词
- *     （菜单那一行只有中文短名与一句说明，多写一句就挤了）。
+ * 入选的只有 **`compact`**（压缩上下文：长对话必需，自动压缩只在阈值触发，手动这一档
+ * 不可替代）；它满足「CLI 本地处理」（实测不发模型请求、不写磁盘、不换会话 id、不改
+ * manager 的 meta）。
+ *
+ * `/context` / `/usage` / `/goal` 曾在白名单里，后来一并删掉了：它们是 Claude CLI 专属
+ * 命令，crush 没有对应能力（会话上下文归因、会话花费、Stop hook 目标都不存在），点了
+ * 只会把字面文本发给模型。相关渲染（`GoalItem` / `GoalRow` / `goal_status` 等）也已删除，
+ * 别顺手加回来。
  *
  * **明确排除的**（每条都有具体理由，别顺手加回来）：
  *   - `clear`：CLI 会换会话 id，要走 `session.replaced` → `conversation.Rekey` 那条
@@ -48,8 +43,8 @@ export const PINNED_COMMANDS: CommandInfo[] = [
     builtin: true,
     description: "Free up context by summarizing the conversation so far",
   },
-  // `/context` / `/usage` / `/goal` 是 Claude CLI 专属命令：crush 没有对应
-  // 能力（会话成本、Stop hook 目标都不存在），点了只会把字面文本发给模型。
+  // 白名单就这一条：`/context` `/usage` `/goal` 是 Claude CLI 专属命令，crush 没有
+  // 对应能力（上下文归因、会话成本、Stop hook 目标都不存在），已随这次清理删除。
 ];
 
 /**

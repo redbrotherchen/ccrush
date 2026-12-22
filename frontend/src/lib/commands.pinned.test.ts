@@ -22,7 +22,11 @@ describe("visibleCommands：内置走白名单，技能走 CLI", () => {
     expect(names).not.toContain("batch");
     expect(names).not.toContain("model");
     expect(names).not.toContain("dataviz");
-    expect(names).toEqual(expect.arrayContaining(["compact", "context", "usage"]));
+    // context / usage 同样是 CLI 报的 builtin，但它们是 Claude CLI 专属命令、crush 没有
+    // 对应能力（会话成本、上下文归因），已随 /goal 一并从白名单移除。
+    expect(names).not.toContain("context");
+    expect(names).not.toContain("usage");
+    expect(names).toEqual(expect.arrayContaining(["compact"]));
   });
 
   it("技能来自 CLI（磁盘上的，会变），不能静态化", () => {
@@ -50,13 +54,7 @@ describe("visibleCommands：内置走白名单，技能走 CLI", () => {
 
   it("指令在前、技能在后（对齐 DSH 的第一屏）", () => {
     // 技能常常带名字前缀（`vue-` / `vercel-`），排在前面时会把三条内置整个挤出一屏。
-    expect(visibleCommands(cli, false).map((c) => c.name)).toEqual([
-      "compact",
-      "context",
-      "usage",
-      "goal",
-      "vue-best-practices",
-    ]);
+    expect(visibleCommands(cli, false).map((c) => c.name)).toEqual(["compact", "vue-best-practices"]);
   });
 });
 
@@ -70,9 +68,6 @@ describe("visibleCommands：没有 CLI 进程时用磁盘技能兜底", () => {
     // 回归：以前这里只剩三条内置指令，用户会以为技能丢了（截图报的就是这个）。
     expect(visibleCommands(undefined, false, disk).map((c) => c.name)).toEqual([
       "compact",
-      "context",
-      "usage",
-      "goal",
       "vue-best-practices",
       "vue-testing-best-practices",
     ]);
@@ -134,15 +129,11 @@ describe("diskSkillCommands：/api/skills 的条目折成菜单项", () => {
 });
 
 describe("PINNED_COMMANDS 的入选约束", () => {
-  it("四条都在，且都标 builtin（排序时落在「指令」组）", () => {
-    expect(PINNED_COMMANDS.map((c) => c.name)).toEqual(["compact", "context", "usage", "goal"]);
+  it("白名单只剩 compact，且标 builtin（排序时落在「指令」组）", () => {
+    // `/context` / `/usage` / `/goal` 是 Claude CLI 专属命令，crush 没有对应能力
+    // （会话成本、Stop hook 目标都不存在），已随这次清理下线——别顺手加回来。
+    expect(PINNED_COMMANDS.map((c) => c.name)).toEqual(["compact"]);
     expect(PINNED_COMMANDS.every((c) => c.builtin === true)).toBe(true);
-  });
-
-  it("`goal` 不带 argumentHint——菜单里那一列是给「还有别的参数要填」的命令用的", () => {
-    // CLI 原字段是 `[<condition> | clear]`，摆在 `/goal` 后面只是噪音：用户点它之后
-    // 自然会在输入框里写条件。
-    expect(PINNED_COMMANDS.find((c) => c.name === "goal")?.argumentHint).toBeUndefined();
   });
 
   // 这几条都碰会话 id / 磁盘写 / manager meta，白名单里不能有它们。
@@ -155,15 +146,7 @@ describe("PINNED_COMMANDS 的入选约束", () => {
   });
 
   it("`/` 补全能匹配到白名单（空查询列出全部）", () => {
-    expect(matchCommands(visibleCommands([], false), "/").map((c) => c.name)).toEqual([
-      "compact",
-      "context",
-      "usage",
-      "goal",
-    ]);
-    expect(matchCommands(visibleCommands([], false), "/co").map((c) => c.name)).toEqual([
-      "compact",
-      "context",
-    ]);
+    expect(matchCommands(visibleCommands([], false), "/").map((c) => c.name)).toEqual(["compact"]);
+    expect(matchCommands(visibleCommands([], false), "/co").map((c) => c.name)).toEqual(["compact"]);
   });
 });

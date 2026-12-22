@@ -147,7 +147,7 @@ describe("ChatPane 指令菜单的技能来源", () => {
   const seed = (cwd: string, skills: { name: string; description?: string }[]) => {
     useAppStore.setState({ diskSkills: { [cwd]: skills } } as never);
   };
-  /** 打开 `/` 菜单并读回候选里的技能名（不含三条内置）。 */
+  /** 打开 `/` 菜单并读回候选里的技能名（含内置 compact）。 */
   const openAndReadNames = () => {
     fireEvent.change(screen.getByLabelText("消息输入框"), { target: { value: "/" } });
     const list = screen.getByLabelText("指令候选");
@@ -155,7 +155,7 @@ describe("ChatPane 指令菜单的技能来源", () => {
   };
 
   // 回归：`init` 要等进程起来才有，而新对话页与刚打开的历史对话都还没有进程——
-  // 那时菜单只剩三条内置，用户会以为技能丢了（实测截图报的就是这个）。
+  // 那时菜单只剩内置那条，用户会以为技能丢了（实测截图报的就是这个）。
   it("没有 initialize 回包时，用磁盘上读到的技能兜底", () => {
     seed("/data/ws", [
       { name: "vue-best-practices", description: "Vue guidance" },
@@ -165,7 +165,7 @@ describe("ChatPane 指令菜单的技能来源", () => {
 
     const names = openAndReadNames();
     expect(names).toEqual(
-      expect.arrayContaining(["compact", "context", "usage", "vue-best-practices", "vue-testing-best-practices"]),
+      expect.arrayContaining(["compact", "vue-best-practices", "vue-testing-best-practices"]),
     );
     // 指令仍然在前（与 DSH 一致），技能在后面。
     expect(names.indexOf("compact")).toBeLessThan(names.indexOf("vue-best-practices"));

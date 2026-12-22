@@ -9,7 +9,7 @@
 // 是两条不同的东西（同 `lib/commands.visibleCommands` 那条注释的道理）。
 
 import type { ReactNode } from "react";
-import { IconCollapse, IconDatabase, IconGauge, IconSpark, IconTarget, IconWrench } from "../common/Icons";
+import { IconCollapse, IconSpark, IconWrench } from "../common/Icons";
 
 /** 一档命令的种类：与 `lib/commands.commandKind` 的返回值同构（不引 CommandInfo，
  *  菜单行本来就是这两样的切片）。 */
@@ -18,9 +18,6 @@ export type CommandKind = "skill" | "builtin";
 const PINNED_ICONS: Record<string, ReactNode> = {
   // 压缩 = 把上下文收拢（不是「下载」，见 IconCollapse 的注释）。
   compact: <IconCollapse size={13} />,
-  context: <IconDatabase size={13} />,
-  usage: <IconGauge size={13} />,
-  goal: <IconTarget size={13} />,
 };
 
 /** 一条命令的行首图标：白名单那几条各有一枚，技能是一颗星，其余内置是扳手。 */

@@ -493,7 +493,7 @@ func (a *app) routes(mux *http.ServeMux) {
 	for _, p := range []string{
 		"/api/sandbox",
 		"/api/attachments", "/api/history/rows", "/api/history/subagent-usage",
-		"/api/history/export", "/api/history/preview", "/api/history/goal-tail",
+		"/api/history/export", "/api/history/preview",
 		"/api/fs/search", "/api/fs/complete", "/api/fs/raw", "/api/fs/blob",
 		"/api/fs/download", "/api/fs/host-file", "/api/projects",
 	} {

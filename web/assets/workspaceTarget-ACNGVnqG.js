@@ -1,1 +1,0 @@
-import{Y as e,pn as t}from"./index-CFXxZcEL.js";function n(t){return t.map(t=>({value:t.path,label:t.name&&t.name!==e(t.path)?`${t.name}（${e(t.path)}）`:e(t.path)}))}function r(e,n){if(e){if(n.some(t=>t.path===e))return e;let r=t(e,n);if(r)return r}return n[0]?.path??``}export{n,r as t};

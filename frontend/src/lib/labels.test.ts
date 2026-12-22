@@ -194,10 +194,8 @@ describe("labels.clockTime", () => {
 });
 
 describe("commandLabel（菜单行首的中文短名）", () => {
-  it("白名单那三条给短名，中文界面才有", () => {
+  it("白名单那条给短名，中文界面才有", () => {
     expect(commandLabel("compact", "zh")).toBe("压缩");
-    expect(commandLabel("context", "zh")).toBe("上下文");
-    expect(commandLabel("usage", "zh")).toBe("用量");
     // 英文界面返回空：`/compact` 本身就是英文，再配一个 Compact 是同词重复。
     expect(commandLabel("compact", "en")).toBe("");
   });

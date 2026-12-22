@@ -208,11 +208,12 @@ src/
   ——「打开该目录最近一条」只在这里成立；**不要在「新对话页上发消息」时用它**。
 - **`/` 指令只显示本部署白名单 + 技能**（`lib/commands.visibleCommands`）：
   CLI 的 `initialize` 会报几十条内置命令（2.1.337 实测 52 条），绝大多数对这个部署没意义
-  （cloud 会话 / design / plugin 作者工具 / workflow），而且**清单随版本漂移**。白名单是
-  `compact` / `context` / `usage` / `goal`。前三条实测是 CLI 本地处理（不花模型、不写盘、
-  不换会话 id、不改 manager meta），界面上没有等价入口；`goal` 是唯一例外——会话级
-  Stop hook，每轮真的发请求花 token，收它只因为界面上没有等价入口，且**必须同时有
-  `GoalRow` 那份 `attachment/goal_status` 渲染**（否则按下去之后状态永远看不见）。
+  （cloud 会话 / design / plugin 作者工具 / workflow），而且**清单随版本漂移**。
+  白名单现在**只有 `compact`**（实测是 CLI 本地处理：不花模型、不写盘、不换会话 id、
+  不改 manager meta），界面上没有等价入口。`/context`、`/usage`、`/goal` 曾是白名单成员，
+  已随对应的渲染代码（`GoalItem` / `GoalRow` / `goal_status` / `goal-tail` 等）一并删除：
+  它们是 Claude CLI 专属命令，crush 没有对应能力（上下文归因、会话花费、Stop hook 目标
+  都不存在）。**别顺手加回来**。
   **明确排除**：`clear`（换会话 id，走
   `session.replaced` 长链路）、`init`（生成 `CLAUDE.md`，而 CLI 只在**项目没有
   CLAUDE.md 时**才把 `AGENTS.md` 当项目指令加载——本仓库正是这种布局）、`model`/`effort`
