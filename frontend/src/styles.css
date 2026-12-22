@@ -273,6 +273,29 @@ pre {
   background: var(--c-scroll-hover);
 }
 
+/* 有轮次刻度时把原生滚动条藏起来，避免和刻度叠在一起。
+ *
+ * **必须与上面的 `.dsh-scroll` 同在未分层区**：`scrollbar-width: thin` 是未分层
+ * 规则，而未分层永远赢过 `@layer` 里的同名冲突（不看书写顺序，也不看特异性）。
+ * 这几条原先写在 `@layer components` 里，等于**从来没生效过**——隐藏失败、10px
+ * 滚动条一直占位，把居中的正文列往左挤 5px，而输入列没有自己的滚动条、在完整
+ * 宽度上居中，两者就错开 5px（无头 Chrome 实测）。 */
+.dsh-scroll-none {
+  scrollbar-width: none;
+}
+.dsh-scroll-none::-webkit-scrollbar {
+  display: none;
+}
+/* 同上，但只在桌面生效：刻度在手机上不渲染，那边要留着原生滚动条当「还能滚」的提示。 */
+@media (min-width: 768px) {
+  .dsh-scroll-none-md {
+    scrollbar-width: none;
+  }
+  .dsh-scroll-none-md::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 /* 代码块里的滚动条。
  *
  * 两件事都不能省：
@@ -441,8 +464,12 @@ pre {
 
 .composer-textarea {
   field-sizing: content;
-  max-height: 168px;
-  min-height: 26px;
+  /* 上限抬高一点，与放宽后的正文比例相称；真正的夹取由 Composer 读本条
+     计算样式得到（见 Composer.tsx `composerMaxHeight`），不再在 JS 里写第二份。 */
+  max-height: 244px;
+  /* 空框就有两行半高（原 26px 单行）：正文变宽后，一行高的输入卡贴在
+     大片正文下面显得太薄。触屏那条 44px 仍由下面的 coarse 查询兜着。 */
+  min-height: 60px;
   resize: none;
   font-size: var(--chat-font-size);
 }
@@ -612,22 +639,8 @@ pre {
     unicode-bidi: embed;
   }
 
-  /* 有轮次刻度时把原生滚动条藏起来，避免和刻度叠在一起。 */
-  .dsh-scroll-none {
-    scrollbar-width: none;
-  }
-  .dsh-scroll-none::-webkit-scrollbar {
-    display: none;
-  }
-  /* 同上，但只在桌面生效：刻度在手机上不渲染，那边要留着原生滚动条。 */
-  @media (min-width: 768px) {
-    .dsh-scroll-none-md {
-      scrollbar-width: none;
-    }
-    .dsh-scroll-none-md::-webkit-scrollbar {
-      display: none;
-    }
-  }
+  /* `.dsh-scroll-none` / `-none-md` 已上移到未分层区（紧挨 `.dsh-scroll`）：
+     写在本层会被未分层的 `scrollbar-width: thin` 压过，隐藏永远不生效。 */
 
   .chat-text {
     font-size: var(--chat-font-size);

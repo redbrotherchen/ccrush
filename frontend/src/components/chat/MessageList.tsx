@@ -24,6 +24,7 @@ import { isAnsweredAsk } from "../../lib/askQuestion";
 import { IconAlert, IconChevronDown, IconSpark } from "../common/Icons";
 import { useLocale, useT } from "../../lib/i18n";
 import { activeTurnIndex, turnsOf, windowStart, type Turn } from "../../lib/turns";
+import { RAIL_MIN_TURNS, chatColumnClass } from "../../lib/chatWidth";
 import { turnChanges, type TurnChanges } from "../../lib/turnChanges";
 import {
   buildProcessRows,
@@ -1573,7 +1574,9 @@ export function MessageList({
         // 溢出，不是内容。
         // `dsh-chat-scroll` 关掉浏览器的 scroll anchoring：它会在内容变化时偷偷改
         // `scrollTop`，和我们的贴底跟随抢同一个值（见 `styles.css` 那条注释）。
-        className={`dsh-scroll dsh-chat-scroll h-full overflow-x-hidden overflow-y-auto ${turns.length >= 2 ? "dsh-scroll-none-md" : ""}`}
+        // 左右留白在内容盒里（由 `chatColumnClass` 给），不在这一层：内容盒的
+        // `max-w-[820px]` 含内边距，与输入框走的是同一个盒子模型，两者右缘才对得上。
+        className={`dsh-scroll dsh-chat-scroll h-full overflow-x-hidden overflow-y-auto ${turns.length >= RAIL_MIN_TURNS ? "dsh-scroll-none-md" : ""}`}
         onScroll={onScroll}
         onWheel={onWheel}
         onPointerDown={onPointerDown}
@@ -1586,15 +1589,9 @@ export function MessageList({
           // `min-w-0`：父级是块级，本来不会撑宽，但这里显式拦住「子元素按 min-content
           // 撑开」这条路，与上面那条 overflow-x-hidden 一起构成围栏。
           //
-          // **宽屏单独放宽**（`xl:` 起）：820px 是按 13 寸笔记本定的，2K/4K 屏上两侧各空出
-          // 几百像素，一段代码或一张表格因此被逼着横向滚动。
-          //
-          // 【输入框现在跟随同一条宽度阶梯】早先输入框固定 820px，宽屏下正文放宽到
-          // 1000/1120 而输入框不动，两者左右边缘明显错位——用户看到的是「输入框比
-          // 对话窄一截」。现在 Composer 用与本行完全相同的
-          // `max-w-[820px] xl:max-w-[1000px] 2xl:max-w-[1120px]`（见 Composer.tsx）。
-          // **改宽度必须两边同时改**，任何一侧单独改都会再次错位。
-          className={`mx-auto w-full min-w-0 max-w-[820px] px-4 pb-2 pt-6 md:px-6 md:pb-3 md:pt-8 xl:max-w-[1000px] 2xl:max-w-[1120px] ${turns.length >= 2 ? "md:pr-10" : ""}`}
+          // 宽度阶梯与 `md:pr-10` 的让位都由 lib/chatWidth.ts 给出，Composer 用的是
+          // 同一个函数——正文与输入框的左右边缘因此不可能再漂移。
+          className={`${chatColumnClass({ rail: turns.length >= RAIL_MIN_TURNS })} pb-2 pt-6 md:pb-3 md:pt-8`}
         >
           {/*
             「加载更早」按钮与消息行之间那 20px 间距原来由**同一个** `space-y-5` 容器提供
@@ -1636,7 +1633,7 @@ export function MessageList({
 
       {/* 刻度栏只在 md 以上出现：手机上那 20px 是从正文里硬挤出来的，3px 高的
           刻度也不好点，横向滑动还容易误触。手机上保留原生滚动条作为「还能滚」的提示。 */}
-      {turns.length >= 2 && (
+      {turns.length >= RAIL_MIN_TURNS && (
         <div
           data-testid="turn-rail"
           className="pointer-events-none absolute bottom-16 right-1 top-6 hidden w-5 items-center justify-center md:flex"

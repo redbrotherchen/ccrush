@@ -130,6 +130,12 @@ function refOf(attachment: PendingAttachment): DraftAttachmentRef {
   };
 }
 
+/** 输入框自动增高的上限：取样式表给它的 `max-height`（读不到时兜回一个可用值）。 */
+function composerMaxHeight(el: HTMLTextAreaElement): number {
+  const px = parseFloat(getComputedStyle(el).maxHeight)
+  return Number.isFinite(px) && px > 0 ? px : 244
+}
+
 /** 输入卡：Enter 发送、Shift+Enter 换行；"/" 唤起命令补全。 */
 export function Composer({
   disabled,
@@ -336,18 +342,22 @@ export function Composer({
     }
   };
 
+  // 自动增高：上限读 CSS 的 `.composer-textarea { max-height }`，不再在脚本里
+  // 另夹一份数字。以前 JS 夹 168、CSS 也写 168，两道阁叠在一起，
+  // 只改 CSS 完全不生效（真正拦住的是脚本）。
+  // `field-sizing: content` 已经让支持的浏览器自己长高，这里是不支持时的回落。
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, composerMaxHeight(el))}px`;
   }, [text]);
 
   useEffect(() => {
     const el = editRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, composerMaxHeight(el))}px`;
     el.focus();
     el.setSelectionRange(el.value.length, el.value.length);
   }, [editingQueued?.id]);
@@ -933,12 +943,11 @@ export function Composer({
         : t("输入消息，/ 命令，@ 文件", "Message, / commands, @ files");
 
   return (
-    // 宽度必须跟会话正文区（MessageList 的滚动容器）完全一致。
-    // 以前这里是裸 `w-full`，输入框铺满整页，而正文被 820/1000/1120 夹在中间，
-    // 左右边缘对不齐。这里只负责「最大宽度 + 居中」，左右留白由 ChatPane 的
-    // 父容器统一给（px-4 md:px-6，与 MessageList 内层的 padding 数值相同），
-    // 否则两层 padding 叠加又会错位。改这里必须同步看 MessageList 与 ChatPane。
-    <div className="mx-auto w-full min-w-0 max-w-[820px] xl:max-w-[1000px] 2xl:max-w-[1120px]">
+    // 宽度不在这里夹：调用方（`ChatPane` 的输入区列盒）已经用 lib/chatWidth.ts 的
+    // `chatColumnClass` 给好最大宽度与左右留白，和正文用的是同一份类名、同一个父
+    // 容器，所以两者等宽同缘。这里再套一层 `max-w-[820px] px-4` 会把留白算两遍，
+    // 输入框就比正文窄一截（历史上正是这个错位）。
+    <div className="w-full min-w-0">
       {mention.open && (
         <MentionMenu
           rows={mention.rows}

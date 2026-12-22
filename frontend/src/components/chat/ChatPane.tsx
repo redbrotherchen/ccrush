@@ -22,6 +22,7 @@ import { visibleCommands } from "../../lib/commands";
 import { isMinimalMode } from "../../lib/sessionMode";
 import { contentItemCount } from "../../lib/titles";
 import { isTurnHead } from "../../lib/model";
+import { chatColumnClass, showsTurnRail } from "../../lib/chatWidth";
 import type { Item } from "../../lib/model";
 import { capacityApply, effortApply, effortFor, effortName, findOption, modelOptionsFromSettings } from "../../lib/providerForm";
 import { sessionToMarkdown } from "../../lib/sessionExport";
@@ -87,6 +88,9 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
    * 每次都是一个新引用，`useMemo` 与 zustand 的相等判定双双失效。
    */
   const itemList = useAppStore((s) => (s.activeId ? s.items[s.activeId] : undefined)) ?? EMPTY_ITEMS;
+  // 轮次刻度让位与否：正文与输入框必须同时让，否则两者右缘差 40px。
+  // 判据与 MessageList 内部画刻度用的是同一个（见 lib/chatWidth.ts）。
+  const railPad = showsTurnRail(itemList);
   const perms = useAppStore((s) => s.perms);
   const questions = useAppStore((s) => s.questions);
   const replyQuestion = useAppStore((s) => s.replyQuestion);
@@ -754,7 +758,7 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
           不给关闭键）。它说的是「环境少了一个可执行文件」，而权限菜单已经因此退出
           原生那几档——不说清的话，用户只会觉得「工作区内修改这个选项怎么没了」。 */}
       {sandboxMissing && (
-        <div className="mx-auto flex w-full max-w-[820px] items-start gap-2 px-4 pb-1 text-[11px] text-warn md:px-6">
+        <div className={`flex items-start gap-2 pb-1 text-[11px] text-warn ${chatColumnClass({ rail: railPad })}`}>
           <IconAlert size={13} className="mt-0.5 shrink-0" />
           <span className="min-w-0">
             {t(
@@ -768,7 +772,7 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
       {/* 这个会话里连不上的 MCP 服务。MCP 是会话启动时连接的，改完配置要重开会话，
           所以这里不给「重试」，只说清是哪个、什么状态。 */}
       {brokenMcp.length > 0 && (
-        <div className="mx-auto flex w-full max-w-[820px] items-start gap-2 px-4 pb-1 text-[11px] text-warn md:px-6">
+        <div className={`flex items-start gap-2 pb-1 text-[11px] text-warn ${chatColumnClass({ rail: railPad })}`}>
           <IconAlert size={13} className="mt-0.5 shrink-0" />
           <span className="min-w-0">
             {t(
@@ -786,8 +790,8 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
       <div
         className={
           centered
-            ? "dsh-scroll relative flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-[calc(env(safe-area-inset-bottom,0px)+24px)] pt-6 md:px-6"
-            : "relative shrink-0 px-4 pb-[calc(env(safe-area-inset-bottom,0px)+8px)] pt-2 md:px-6 md:pb-4"
+            ? "dsh-scroll relative flex min-h-0 flex-1 flex-col overflow-y-auto pb-[calc(env(safe-area-inset-bottom,0px)+24px)] pt-6"
+            : "relative shrink-0 pb-[calc(env(safe-area-inset-bottom,0px)+8px)] pt-2 md:pb-4"
         }
       >
         {/* 新对话页的背景人像：一张立绘转出来的点阵（`HeroDotsBackdrop`）。
@@ -805,8 +809,8 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
             高度，卡片收得再矮，被压在下面的那几行正文照样看不见——而「收起先读上面那段」
             正是这个动作的目的。收起态的卡片改成一枚正文流里的贴底横条。 */}
         {(overlayPending.length > 0 || activeQuestions.length > 0) && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-full z-20 px-3 pb-2 md:px-6">
-            <div className="dsh-scroll mx-auto max-h-[64dvh] w-full max-w-[820px] overflow-y-auto">
+          <div className="pointer-events-none absolute inset-x-0 bottom-full z-20 pb-2">
+            <div className={`dsh-scroll max-h-[64dvh] overflow-y-auto ${chatColumnClass({ rail: railPad })}`}>
               {/* 审批卡里的文件路径也要能点开（`Read` / `Edit` / `Write` 的审批就是
                   「要不要动这个文件」）——**这一层必须自己提供两个 context**：
                   它挂在 `MessageList` 之外，而 `ToolCwdContext` 是 `MessageList` 内部
@@ -847,7 +851,7 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
             与浮层同一套卡片组件，只是 `collapsed` 受控为 true——草稿、页码都在 progress
             里，点一下「展开」就回到浮层（那里才有 64dvh 的高度预算）。 */}
         {collapsedPending.length > 0 && (
-          <div className="mx-auto mb-1.5 w-full max-w-[820px] space-y-2">
+          <div className={`mb-1.5 space-y-2 ${chatColumnClass({ rail: railPad })}`}>
             {collapsedPending.map((p) => (
               <AskUserQuestionPanel
                 key={p.request_id}
@@ -859,7 +863,11 @@ export function ChatPane({ onToggleSidebar, onAddWorkspace, rightOpen, onToggleR
             ))}
           </div>
         )}
-        <div className="mx-auto my-auto w-full max-w-[820px]">
+        {/* 这一格就是输入区的列盒：宽度阶梯与左右留白全部来自 lib/chatWidth.ts，
+            与正文（MessageList 的内容盒）是同一份类名。`ChatPane` 根就是它的父容器，
+            正文那侧同层同宽，所以两者永远等宽同缘。Composer 自己不再夹宽度——
+            再套一层 max-w + px 会把留白算两遍，输入框反而比正文窄。 */}
+        <div className={`my-auto ${chatColumnClass({ rail: railPad })}`}>
           {newChat && (
             <div className="mb-6 flex flex-col items-center gap-2 text-center">
               <div className="flex items-center gap-2.5">
