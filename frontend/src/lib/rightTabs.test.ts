@@ -1,9 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
-  MAX_TERMINALS,
   loadRightTabs,
   maxFileSeq,
-  maxTermSeq,
   moveTabTo,
   parseRightTabs,
   restoreTabs,
@@ -12,16 +10,13 @@ import {
   type RightTabsState,
 } from "./rightTabs";
 
-const label = (kind: string) => (kind === "files" ? "文件" : kind === "git" ? "Git" : "轨迹");
+const label = (kind: string) => (kind === "files" ? "文件" : "");
 
 function state(over: Partial<RightTabsState> = {}): RightTabsState {
   return {
     cwd: "/w",
-    tabs: [
-      { id: "files-a", kind: "files", label: "文件", pane: "a" },
-      { id: "term-1", kind: "terminal", label: "bash", pane: "a" },
-    ],
-    activeA: "term-1",
+    tabs: [{ id: "files-a", kind: "files", label: "文件", pane: "a" }],
+    activeA: "files-a",
     activeB: "",
     split: false,
     ...over,
@@ -41,40 +36,54 @@ describe("parseRightTabs", () => {
       cwd: "/w",
       tabs: [
         { id: "someone-else", kind: "files", label: "Files", pane: "b" },
-        { id: "term-7", kind: "terminal", label: "bash 7", pane: "a" },
+        { id: "whatever", kind: "subagent", label: "research", pane: "a", sessionId: "s1", agentId: "a1" },
       ],
-      activeA: "term-7",
+      activeA: "whatever",
       activeB: "",
       split: false,
     })!;
-    expect(parsed.tabs.map((tab) => tab.id)).toEqual(["files-b", "term-7"]);
+    // 两条的 id 都由 kind + pane（子代理再带 id 字段）重算，存档里那串不作数。
+    expect(parsed.tabs.map((tab) => tab.id)).toEqual(["files-b", "sub-s1-a1-a"]);
     // 标题由调用方按当前语言补（存档里那份可能是切语言之前的）。
     expect(parsed.tabs[0].label).toBe("");
-    expect(parsed.tabs[1].label).toBe("bash 7");
   });
 
-  it("丢掉不认识的 kind / pane / 终端 id，去掉重复项", () => {
+  it("丢掉不认识的 kind / pane，去掉重复项", () => {
     const parsed = parseRightTabs({
       cwd: "/w",
       tabs: [
         { kind: "wat", pane: "a" },
         { kind: "files", pane: "c" },
-        { id: "bash", kind: "terminal", pane: "a" },
-        { id: "term-3", kind: "terminal", pane: "a" },
-        { id: "term-3", kind: "terminal", pane: "a" },
+        { kind: "files", pane: "a" },
+        { kind: "files", pane: "a" },
       ],
     })!;
-    expect(parsed.tabs.map((tab) => tab.id)).toEqual(["term-3"]);
+    expect(parsed.tabs.map((tab) => tab.id)).toEqual(["files-a"]);
   });
 
-  it("终端数量夹在上限内（与后端 maxTerminals 一致）", () => {
-    const tabs = Array.from({ length: MAX_TERMINALS + 4 }, (_, i) => ({
-      id: `term-${i + 1}`,
-      kind: "terminal",
-      label: `bash ${i + 1}`,
-      pane: "a",
-    }));
-    expect(parseRightTabs({ cwd: "/w", tabs })!.tabs).toHaveLength(MAX_TERMINALS);
+  /**
+   * 已下线的三种标签必须**在 parse 阶段就消失**，而不是留到渲染时才发现没分支。
+   *
+   * 老版本用户的 localStorage 里躺着 git / terminal / trace 条目。若只删 TS 类型
+   * 而 `KINDS` 白名单还认它们，这些条目会被解析出来、拿不到标题、又落进任何渲染
+   * 分支——用户得到的是几个点了什么都看不到的空标签。这条测试就是那个保证。
+   */
+  it("旧存档里的 Git / 终端 / 轨迹条目一并丢掉", () => {
+    const parsed = parseRightTabs({
+      cwd: "/w",
+      tabs: [
+        { id: "files-a", kind: "files", label: "文件", pane: "a" },
+        { id: "git-a", kind: "git", label: "Git", pane: "a" },
+        { id: "term-1", kind: "terminal", label: "bash", pane: "a" },
+        { id: "trace-a", kind: "trace", label: "轨迹", pane: "a" },
+      ],
+      // 激活项原本指向被丢掉的终端标签：回落到开始页，而不是指向不存在的 id。
+      activeA: "term-1",
+      activeB: "",
+      split: false,
+    })!;
+    expect(parsed.tabs.map((tab) => tab.id)).toEqual(["files-a"]);
+    expect(parsed.activeA).toBe("");
   });
 
   it("子代理标签必须带 sessionId 与 agentId", () => {
@@ -123,15 +132,15 @@ describe("存档读写", () => {
 });
 
 describe("restoreTabs", () => {
-  it("文件 / Git / 轨迹的标题按当前语言补", () => {
+  it("文件面板的标题按当前语言补", () => {
     const saved = state({
       tabs: [
         { id: "files-a", kind: "files", label: "Files", pane: "a" },
-        { id: "git-b", kind: "git", label: "Git", pane: "b" },
+        { id: "files-b", kind: "files", label: "Files", pane: "b" },
       ],
     });
     const out = restoreTabs(saved, { activeSession: null, label })!;
-    expect(out.tabs.map((tab) => tab.label)).toEqual(["文件", "Git"]);
+    expect(out.tabs.map((tab) => tab.label)).toEqual(["文件", "文件"]);
   });
 
   it("别的对话的子代理标签不恢复，当前这条的恢复", () => {
@@ -168,23 +177,16 @@ describe("restoreTabs", () => {
       state({
         tabs: [
           { id: "files-a", kind: "files", label: "", pane: "a" },
-          { id: "git-b", kind: "git", label: "", pane: "b" },
+          { id: "files-b", kind: "files", label: "", pane: "b" },
         ],
         activeA: "files-a",
-        activeB: "git-b",
+        activeB: "files-b",
         split: true,
       }),
       { activeSession: null, label },
     )!;
     expect(out.split).toBe(true);
-    expect(out.activeB).toBe("git-b");
-  });
-});
-
-describe("maxTermSeq", () => {
-  it("新终端接着存档里的最大序号往下编", () => {
-    expect(maxTermSeq([{ id: "term-3", kind: "terminal", label: "bash 3", pane: "a" }])).toBe(3);
-    expect(maxTermSeq([{ id: "files-a", kind: "files", label: "", pane: "a" }])).toBe(0);
+    expect(out.activeB).toBe("files-b");
   });
 });
 
@@ -225,7 +227,7 @@ describe("文件标签（一个文件一个）", () => {
       maxFileSeq([
         { id: "file-2", kind: "file", label: "a", pane: "a", path: "a" },
         { id: "file-11", kind: "file", label: "b", pane: "a", path: "b" },
-        { id: "term-99", kind: "terminal", label: "bash", pane: "a" },
+        { id: "files-a", kind: "files", label: "文件", pane: "a" },
       ]),
     ).toBe(11);
     expect(maxFileSeq([])).toBe(0);
@@ -271,27 +273,27 @@ describe("tabInsertSlot", () => {
 });
 
 describe("moveTabTo", () => {
-  const ids = ["files-a", "git-a", "term-1"];
+  const ids = ["files-a", "sub-a", "file-1"];
 
   it("往下拖：插槽要减一格（先摘掉自己再找落点）", () => {
-    // 把第一个拖到 term-1 右边（插槽 3）：摘掉自己后 term-1 在下标 1，插到它后面 = 2
-    expect(moveTabTo(ids, "files-a", 3)).toEqual(["git-a", "term-1", "files-a"]);
-    // 拖到 git-a 前面（插槽 1）：原位，不变
+    // 把第一个拖到 file-1 右边（插槽 3）：摘掉自己后 file-1 在下标 1，插到它后面 = 2
+    expect(moveTabTo(ids, "files-a", 3)).toEqual(["sub-a", "file-1", "files-a"]);
+    // 拖到 sub-a 前面（插槽 1）：原位，不变
     expect(moveTabTo(ids, "files-a", 1)).toEqual(ids);
   });
 
   it("往上拖：插槽直接用（自己那格已经被摘掉了）", () => {
-    expect(moveTabTo(ids, "term-1", 0)).toEqual(["term-1", "files-a", "git-a"]);
-    expect(moveTabTo(ids, "git-a", 0)).toEqual(["git-a", "files-a", "term-1"]);
+    expect(moveTabTo(ids, "file-1", 0)).toEqual(["file-1", "files-a", "sub-a"]);
+    expect(moveTabTo(ids, "sub-a", 0)).toEqual(["sub-a", "files-a", "file-1"]);
   });
 
   it("插在自己左右两个缝隙上等于没动", () => {
-    expect(moveTabTo(ids, "git-a", 1)).toEqual(ids);
-    expect(moveTabTo(ids, "git-a", 2)).toEqual(ids);
+    expect(moveTabTo(ids, "sub-a", 1)).toEqual(ids);
+    expect(moveTabTo(ids, "sub-a", 2)).toEqual(ids);
   });
 
   it("越界的插槽夹回合法区间，认不出的 id 原样返回", () => {
-    expect(moveTabTo(ids, "files-a", 99)).toEqual(["git-a", "term-1", "files-a"]);
+    expect(moveTabTo(ids, "files-a", 99)).toEqual(["sub-a", "file-1", "files-a"]);
     expect(moveTabTo(ids, "files-a", -5)).toEqual(ids);
     expect(moveTabTo(ids, "nope", 2)).toEqual(ids);
   });

@@ -4,22 +4,10 @@ import { RightSidebar, RightSidebarDock, clampWidth, revealTabInStrip } from "./
 import { useSidebarStore } from "../../store/useSidebarStore";
 import { useAppStore } from "../../store/useAppStore";
 
-// 面板本身另有实现细节（文件树 / Git / xterm），这里只验证标签页自己的开合逻辑。
+// 面板本身另有实现细节（文件树 / 文件预览），这里只验证标签页自己的开合逻辑。
 vi.mock("./FilesPanel", () => ({ FilesPanel: () => <div>FILES</div> }));
-vi.mock("./GitPanel", () => ({ GitPanel: () => <div>GIT</div> }));
-vi.mock("./TerminalView", () => ({ default: () => <div>TERM</div> }));
 vi.mock("./SubagentPanel", () => ({ SubagentPanel: () => <div>SUB</div> }));
 vi.mock("./FileTabPanel", () => ({ FileTabPanel: ({ path }: { path: string }) => <div>FILE-TAB {path}</div> }));
-vi.mock("./TracePanel", () => ({
-  TracePanel: ({ onJump }: { onJump?: () => void }) => (
-    <div>
-      TRACE
-      <button type="button" onClick={() => onJump?.()}>
-        JUMP
-      </button>
-    </div>
-  ),
-}));
 
 beforeEach(() => {
   localStorage.clear();
@@ -33,9 +21,24 @@ function setup() {
 
 const openStart = () => fireEvent.click(screen.getByRole("button", { name: "回到开始页" }));
 const openFiles = () => fireEvent.click(screen.getByRole("button", { name: /工作区文件/ }));
-const openGit = () => fireEvent.click(screen.getByRole("button", { name: /^Git/ }));
-const openTerminal = () => fireEvent.click(screen.getByRole("button", { name: /新建终端/ }));
-const openTrace = () => fireEvent.click(screen.getByRole("button", { name: /执行轨迹/ }));
+const split = () => fireEvent.click(screen.getByLabelText("分栏"));
+const fold = () => fireEvent.click(screen.getByLabelText("关闭这一栏"));
+
+/**
+ * 开一个文件标签：走 store 上那条一次性请求，与对话里点「在右侧栏打开」同一条路。
+ *
+ * 这一组用例原先拿 Git / 终端 / 轨迹标签当「凑出第二颗标签」的道具，那三种标签
+ * 已经下线（开始页只剩「工作区文件」一张卡）。但拖拽重排、关闭回落、刷新恢复、
+ * 分栏归属这些行为与标签是什么种类无关，仍然要测——文件标签就是现在能开出
+ * 多颗的那个入口。
+ */
+const openFile = (path: string) =>
+  act(() => {
+    useSidebarStore.getState().requestOpenFile(path);
+  });
+
+/** 标签条里的标签顺序（拖动中的提示线也带 data-tab-*，按 data-tab-id 取才是标签）。 */
+const tabOrder = () => [...document.querySelectorAll("[data-tab-id]")].map((el) => el.getAttribute("data-tab-id") ?? "");
 
 describe("RightSidebar 开始页栅格", () => {
   // 列数按容器宽度切，不看视口：右侧栏是拖出来的，宽度和 viewport 没关系。
@@ -70,19 +73,19 @@ describe("RightSidebar 收起侧栏", () => {
     expect(shell().className).toBe("contents");
     openFiles();
     openStart();
-    openGit();
-    expect(screen.getByText("GIT")).toBeInTheDocument();
+    openFile("a.ts");
+    expect(screen.getByText("FILE-TAB a.ts")).toBeInTheDocument();
 
     set(false);
-    // 收起：只是隐藏，标签与面板都还在 DOM 里（终端 PTY 才不会被 SIGHUP）。
+    // 收起：只是隐藏，标签与面板都还在 DOM 里（重新打开不必从头开标签）。
     expect(shell().className).toBe("hidden");
-    expect(screen.getByText("GIT")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Git$/ })).toBeInTheDocument();
+    expect(screen.getByText("FILE-TAB a.ts")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "a.ts" })).toBeInTheDocument();
 
     set(true);
     expect(shell().className).toBe("contents");
-    // Git 仍是选中的那个标签，没有被重置回「文件」或开始页。
-    expect(screen.getByText("GIT")).toBeInTheDocument();
+    // 文件标签仍是选中的那个，没有被重置回「文件」或开始页。
+    expect(screen.getByText("FILE-TAB a.ts").closest("div.hidden")).toBeNull();
     expect(screen.getByText("FILES").closest("div.hidden")).not.toBeNull();
     expect(onClose).not.toHaveBeenCalled();
   });
@@ -116,14 +119,20 @@ describe("RightSidebar 收起侧栏", () => {
 });
 
 describe("RightSidebar 标签页", () => {
-  it("默认停在开始页：四张功能卡片，不自动打开「文件」，也不显示 +", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    useSidebarStore.setState({ openRequest: null, cwd: "/w" });
+    useAppStore.setState({ subagentView: null, activeId: "sess-1" });
+  });
+
+  it("默认停在开始页：只一张卡片，不自动打开「文件」，也不显示 +", () => {
     setup();
     expect(screen.getByRole("button", { name: /工作区文件/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Git/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /执行轨迹/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /新建终端/ })).toBeInTheDocument();
+    // Git / 终端 / 轨迹三张卡已下线：开始页不该再出现它们的入口。
+    expect(screen.queryByRole("button", { name: /^Git/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /新建终端/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /执行轨迹/ })).toBeNull();
     expect(screen.queryByText("FILES")).toBeNull();
-    expect(screen.queryByText("GIT")).toBeNull();
     // 已经在开始页了，+ 点了不会有任何变化，不摆。
     expect(screen.queryByRole("button", { name: "回到开始页" })).toBeNull();
   });
@@ -157,39 +166,25 @@ describe("RightSidebar 标签页", () => {
     expect(screen.getByRole("button", { name: /^文件$/ })).toBeInTheDocument();
   });
 
-  it("轨迹标签是单例：再点一次卡片只切回去，不会开第二份", () => {
+  it("文件面板标签是单例：再点一次卡片只切回去，不会开第二份", () => {
     setup();
-    openTrace();
-    expect(screen.getByText("TRACE")).toBeInTheDocument();
+    openFiles();
+    expect(screen.getByText("FILES")).toBeInTheDocument();
     openStart();
-    openTrace();
-    expect(screen.getAllByRole("button", { name: /^轨迹/ })).toHaveLength(1);
-  });
-
-  it("从开始页可以开第二个终端，每个终端各自一个标签", async () => {
-    setup();
-    openTerminal();
-    openStart();
-    openTerminal();
-
-    expect(screen.getByRole("button", { name: /^bash$/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^bash 2$/ })).toBeInTheDocument();
-    // 终端是懒加载组件，等它挂载完再数
-    await waitFor(() => expect(screen.getAllByText("TERM")).toHaveLength(2));
+    openFiles();
+    expect(screen.getAllByRole("button", { name: /^文件$/ })).toHaveLength(1);
   });
 
   it("关掉当前标签后切到相邻标签", () => {
     setup();
-    openFiles();
-    openStart();
-    openGit();
+    openFile("a.ts");
+    openFile("b.ts"); // 当前是 b.ts
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭 Git" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭 b.ts" }));
 
-    expect(screen.queryByText("GIT")).toBeNull();
-    // 只剩文件标签，且它是可见的那个
-    const files = screen.getByText("FILES");
-    expect(files.closest("div.hidden")).toBeNull();
+    expect(screen.queryByText("FILE-TAB b.ts")).toBeNull();
+    // 只剩 a.ts 那颗，且它是可见的那个
+    expect(screen.getByText("FILE-TAB a.ts").closest("div.hidden")).toBeNull();
   });
 
   it("关掉所有标签后回到开始页", () => {
@@ -201,17 +196,15 @@ describe("RightSidebar 标签页", () => {
     expect(screen.queryByText("FILES")).toBeNull();
   });
 
-  // 标签一多就横向溢出。滚动条不画（8px 细条压在 56px 高的标题行下沿），
-  // 所以滚轮必须能滚：纵向滚轮换成 scrollLeft，否则用户只能去拖那条看不见的条。
+  // 标签一多就横向溢出。滚动条不画（8px 细条压在 56px 高的标题行下沿）。
   // 标签条横向溢出时**不劫持纵向滚轮**：那一排是侧栏里的窄条，读者真正要滚的是下面
   // 的面板内容。曾经把纵向滚轮换算成横向（换算必须 preventDefault），鼠标停在标签上
-  // 就再也滚不动文件树 / Git 列表。横向留给浏览器原生的触控板横滑与 Shift+滚轮。
+  // 就再也滚不动文件树。横向留给浏览器原生的触控板横滑与 Shift+滚轮。
   it("标签行不显示滚动条，且纵向滚轮不被劫持（交给下面的面板）", () => {
     setup();
-    openTerminal();
-    openStart();
-    openTerminal();
-    const strip = screen.getByRole("button", { name: /^bash$/ }).closest(".dsh-scroll-none") as HTMLElement;
+    openFile("a.ts");
+    openFile("b.ts");
+    const strip = screen.getByRole("button", { name: "a.ts" }).closest(".dsh-scroll-none") as HTMLElement;
     expect(strip).not.toBeNull();
     // 不显示滚动条靠的是 dsh-scroll-none（不用 dsh-scroll 那份 8px 细条）。
     expect(strip.className).not.toContain("dsh-scroll ");
@@ -320,9 +313,8 @@ describe("revealTabInStrip", () => {
 
   it("打开标签后（选中的那个在视野外）自动滚过去", async () => {
     setup();
-    openTerminal();
-    openStart();
-    const strip = screen.getByRole("button", { name: /^bash$/ }).closest(".dsh-scroll-none") as HTMLElement;
+    openFile("a.ts");
+    const strip = screen.getByRole("button", { name: "a.ts" }).closest(".dsh-scroll-none") as HTMLElement;
     expect(strip).not.toBeNull();
 
     // jsdom 没有布局：容器钉成 0..120，每个标签 80 宽、按 DOM 顺序排在 idx*80 处。
@@ -338,8 +330,8 @@ describe("revealTabInStrip", () => {
       return at < 0 ? rect(0, 0) : rect(at * 80, 80);
     };
     try {
-      // 已经在开始页了，直接开第二个终端：它接在第一颗后面、落在容器外。
-      openTerminal();
+      // 再开一个文件标签：它接在第一颗后面、落在容器外。
+      openFile("b.ts");
       // 第二个标签 80..160，容器右沿 120：160 - 120 + 6
       await waitFor(() => expect(scrollTo).toHaveBeenCalledWith({ left: 46, behavior: "smooth" }));
     } finally {
@@ -402,23 +394,24 @@ describe("RightSidebar 停靠与宽度", () => {
 });
 
 describe("RightSidebar 换工作区", () => {
-  it("换工作区结束终端标签，回到开始页/文件标签，而不是静默重启 shell", async () => {
+  // 换工作区时只留「文件面板」标签（它跟着工作区走，换目录只是重拉一棵树），
+  // 其余标签都结束：子代理只在那条对话里成立，文件标签的 `path` 又是相对旧目录写的。
+  it("换工作区只留文件面板标签，其余结束", () => {
     const { rerender } = (() => {
       const onClose = vi.fn();
       const r = render(<RightSidebar cwd="/w" onClose={onClose} />);
       return { rerender: (cwd: string) => r.rerender(<RightSidebar cwd={cwd} onClose={onClose} />) };
     })();
 
-    openTerminal();
-    await waitFor(() => expect(screen.getAllByText("TERM")).toHaveLength(1));
+    openFiles();
+    openFile("a.ts");
+    expect(screen.getByText("FILE-TAB a.ts")).toBeInTheDocument();
 
     rerender("/w2");
 
-    // 终端标签必须消失（旧 shell 的 cwd 不成立，应结束而不是重建）。
-    await waitFor(() => expect(screen.queryByText("TERM")).toBeNull());
-    expect(screen.queryByRole("button", { name: /^bash/ })).toBeNull();
-    // 回到开始页
-    expect(screen.getByRole("button", { name: /工作区文件/ })).toBeInTheDocument();
+    // 文件面板留着，文件标签结束。
+    expect(screen.getByText("FILES")).toBeInTheDocument();
+    expect(screen.queryByText(/FILE-TAB/)).toBeNull();
   });
 
   // 文件标签的 `path` 是**相对旧工作区**的写法。留着它，`FileTabPanel` 会拿新 cwd +
@@ -452,36 +445,34 @@ describe("RightSidebar 刷新后恢复标签", () => {
     useAppStore.setState({ subagentView: null, activeId: "sess-1" });
   });
 
-  it("文件 / Git / 终端与当前选中项都回来（终端是新 shell）", async () => {
+  it("文件面板与文件标签、当前选中项都回来", () => {
     const first = remount();
     openFiles();
     openStart();
-    openTerminal();
-    await waitFor(() => expect(screen.getByText("TERM")).toBeInTheDocument());
+    openFile("a.ts");
     first.unmount();
 
     remount();
-    expect(screen.getByRole("button", { name: /^bash$/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^文件$/ })).toBeInTheDocument();
-    // 终端是刷新前选中的那个，不是回到开始页
-    expect(screen.getByText("TERM").closest("div.hidden")).toBeNull();
+    expect(screen.getByRole("button", { name: "a.ts" })).toBeInTheDocument();
+    // 文件标签是刷新前选中的那个，不是回到开始页
+    expect(screen.getByText("FILE-TAB a.ts").closest("div.hidden")).toBeNull();
     expect(screen.getByText("FILES").closest("div.hidden")).not.toBeNull();
   });
 
-  it("新终端接着恢复出来的序号编号，不撞 id", async () => {
+  // 序号必须接着存档里的最大值往下编：从 1 重起会撞上刚恢复出来的那颗，
+  // React 的 key 与「已经开着就切过去」的判据都会错。
+  it("新文件标签接着恢复出来的序号编号，不撞 id", () => {
     const first = remount();
-    openTerminal();
-    openStart();
-    openTerminal();
-    await waitFor(() => expect(screen.getByRole("button", { name: /^bash 2$/ })).toBeInTheDocument());
+    openFile("a.ts");
+    openFile("b.ts");
+    expect(tabOrder()).toEqual(["file-1", "file-2"]);
     first.unmount();
 
-    const second = remount();
-    openStart();
-    openTerminal();
-    expect(screen.getByRole("button", { name: /^bash 3$/ })).toBeInTheDocument();
-    expect(screen.getAllByText("TERM")).toHaveLength(3);
-    second.onClose.mockClear();
+    remount();
+    openFile("c.ts");
+    expect(tabOrder()).toEqual(["file-1", "file-2", "file-3"]);
+    expect(screen.getAllByText("FILE-TAB c.ts")).toHaveLength(1);
   });
 
   it("换了工作区再打开：不把上一目录的标签搬过去", () => {
@@ -603,15 +594,13 @@ describe("RightSidebar 切对话时关掉别的对话的子代理", () => {
     r.unmount();
   });
 
-  it("文件 / Git 标签不受影响（它们跟着工作区走，不跟对话）", () => {
+  it("跟着工作区的标签不受影响（它们不跟对话走）", () => {
     render(<RightSidebar cwd="/w" onClose={() => {}} />);
     openFiles();
-    // 开完「文件」就进标签页了，开始页的卡片不在屏幕上：先点 `+` 回开始页再开 Git。
-    openStart();
-    openGit();
+    openFile("a.ts");
     act(() => useAppStore.setState({ activeId: "sess-2" }));
     expect(screen.getByText("FILES")).toBeInTheDocument();
-    expect(screen.getByText("GIT")).toBeInTheDocument();
+    expect(screen.getByText("FILE-TAB a.ts")).toBeInTheDocument();
   });
 });
 
@@ -642,24 +631,23 @@ describe("RightSidebar 桌面全屏与分栏", () => {
     expect(screen.getByLabelText("调整侧栏宽度")).not.toHaveClass("hidden");
   });
 
-  it("两栏可以同时打开文件与 Git（一边一个）", () => {
+  it("两栏可以同时打开文件面板与一个文件（一边一个）", () => {
     setup();
-    openGit(); // A 栏：Git
-    fireEvent.click(screen.getByRole("button", { name: "分栏" }));
-    // B 栏的开始页开文件：A 栏的 Git 不受影响。
-    fireEvent.click(screen.getByRole("button", { name: /工作区文件/ }));
+    openFiles(); // A 栏：文件面板
+    split();
+    // `splitOff` 把焦点交给 B 栏，而 B 栏停在开始页：这一边开文件标签。
+    // A 栏的文件面板不受影响。
+    openFile("a.ts");
 
-    expect(screen.getByText("GIT").closest("div.hidden")).toBeNull();
     expect(screen.getByText("FILES").closest("div.hidden")).toBeNull();
-    expect(screen.getAllByText("FILES")).toHaveLength(1);
-    expect(screen.getAllByText("GIT")).toHaveLength(1);
+    expect(screen.getByText("FILE-TAB a.ts").closest("div.hidden")).toBeNull();
   });
 
   it("同一个面板也能两栏各开一份，关栏时重复的那份丢掉", () => {
     setup();
     openFiles(); // A 栏：文件
-    fireEvent.click(screen.getByRole("button", { name: "分栏" }));
-    fireEvent.click(screen.getByRole("button", { name: /工作区文件/ })); // B 栏：再来一份
+    split();
+    openFiles(); // B 栏：再来一份
 
     expect(screen.getAllByText("FILES")).toHaveLength(2);
     for (const node of screen.getAllByText("FILES")) {
@@ -667,23 +655,23 @@ describe("RightSidebar 桌面全屏与分栏", () => {
     }
 
     // 并回一栏：A 栏已经有文件面板，B 栏那份副本丢掉，只留一份。
-    fireEvent.click(screen.getByRole("button", { name: "关闭这一栏" }));
+    fold();
     expect(screen.queryByRole("separator", { name: "调整两栏宽度" })).toBeNull();
     expect(screen.getAllByText("FILES")).toHaveLength(1);
     expect(screen.getByText("FILES").closest("div.hidden")).toBeNull();
   });
 
-  it("并栏时终端标签只改归属，不重挂（PTY 不会被杀）", async () => {
+  it("并栏时文件标签只改归属，不重挂", () => {
     setup();
-    openFiles(); // A 栏有标签，分栏后只有 B 栏显示开始页
-    fireEvent.click(screen.getByRole("button", { name: "分栏" }));
-    // B 栏开一个终端
-    fireEvent.click(screen.getByRole("button", { name: /新建终端/ }));
-    const term = await screen.findByText("TERM");
+    openFile("a.ts"); // A 栏有标签，分栏后只有 B 栏显示开始页
+    split();
+    openFile("b.ts"); // B 栏开一个文件标签
+    const tab = screen.getByText("FILE-TAB b.ts");
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭这一栏" }));
-    await waitFor(() => expect(screen.getByText("TERM")).toBe(term));
-    expect(screen.getAllByText("TERM")).toHaveLength(1);
+    fold();
+    // 同一个 DOM 节点：并栏只改 pane，元素不搬家（重挂等于重读一遍文件）。
+    expect(screen.getByText("FILE-TAB b.ts")).toBe(tab);
+    expect(screen.getAllByText(/FILE-TAB/)).toHaveLength(2);
   });
 
   it("窄屏（浮层）下不出现全屏/分栏入口", () => {
@@ -691,45 +679,6 @@ describe("RightSidebar 桌面全屏与分栏", () => {
     setup();
     expect(screen.queryByRole("button", { name: "分栏" })).toBeNull();
     expect(screen.queryByRole("button", { name: "全屏" })).toBeNull();
-  });
-});
-
-// 轨迹里点一步的意义是「带我去看那一条」：对话区在后面滚过去了，但面板还盖着。
-describe("RightSidebar 轨迹跳转后收起遮挡层", () => {
-  function setViewport(width: number) {
-    Object.defineProperty(window, "innerWidth", { value: width, configurable: true, writable: true });
-  }
-
-  const jump = () => fireEvent.click(screen.getByRole("button", { name: "JUMP" }));
-
-  it("移动端抽屉里点一步会关掉侧栏", () => {
-    setViewport(900);
-    const onClose = vi.fn();
-    render(<RightSidebar cwd="/w" onClose={onClose} />);
-    openTrace();
-    jump();
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it("桌面全屏下点一步也会退出遮挡", () => {
-    setViewport(1400);
-    const onClose = vi.fn();
-    render(<RightSidebar cwd="/w" onClose={onClose} />);
-    fireEvent.click(screen.getByRole("button", { name: "全屏" }));
-    openTrace();
-    jump();
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  // 停靠时侧栏不遮挡对话区：收起来反而把用户正在看的轨迹藏掉，
-  // 而对话区那边已经滚过去了，谁也说不清「刚才点的那一步在哪」。
-  it("桌面停靠时不关（不遮挡对话区）", () => {
-    setViewport(1400);
-    const onClose = vi.fn();
-    render(<RightSidebar cwd="/w" onClose={onClose} />);
-    openTrace();
-    jump();
-    expect(onClose).not.toHaveBeenCalled();
   });
 });
 
@@ -876,16 +825,16 @@ describe("RightSidebar 分栏与文件标签", () => {
         cwd: "/w",
         tabs: [
           { id: "files-a", kind: "files", label: "文件", pane: "a" },
-          { id: "git-b", kind: "git", label: "Git", pane: "b" },
+          { id: "file-1", kind: "file", label: "a.ts", pane: "b", path: "a.ts" },
         ],
         activeA: "files-a",
-        activeB: "git-b",
+        activeB: "file-1",
         split: true,
       }),
     );
     render(<RightSidebar cwd="/w" onClose={() => {}} />);
     expect(screen.getByText("FILES")).toBeInTheDocument();
-    expect(screen.getByText("GIT")).toBeInTheDocument();
+    expect(screen.getByText("FILE-TAB a.ts")).toBeInTheDocument();
     // 恢复出来仍是分栏：两栏都有标签，分栏按钮因此变成「关闭这一栏」。
     expect(screen.getByLabelText("关闭这一栏")).toBeInTheDocument();
   });
@@ -954,30 +903,29 @@ describe("标签拖拽重排", () => {
     try {
       render(<RightSidebar cwd="/w" onClose={() => {}} />);
       openFiles(); // files-a
-      openStart();
-      openGit(); // git-a
-      expect(tabOrder()).toEqual(["files-a", "git-a"]);
+      openFile("a.ts"); // file-1
+      expect(tabOrder()).toEqual(["files-a", "file-1"]);
 
       const from = tabEl(/^文件$/);
       fireEvent.pointerDown(from, { pointerId: 1, button: 0, buttons: 1, clientX: 10, clientY: 20, pointerType: "mouse" });
       // 阈值之内：还只是「按下」，不画提示线、不动顺序
       fireEvent.pointerMove(from, { pointerId: 1, buttons: 1, clientX: 12, clientY: 20 });
       expect(document.querySelector("[data-tab-caret]")).toBeNull();
-      expect(tabOrder()).toEqual(["files-a", "git-a"]);
+      expect(tabOrder()).toEqual(["files-a", "file-1"]);
 
-      // 越过 git-a 的中线（150）：插到它后面
+      // 越过 file-1 的中线（150）：插到它后面
       fireEvent.pointerMove(from, { pointerId: 1, buttons: 1, clientX: 180, clientY: 20 });
       expect(document.querySelector("[data-tab-caret]")).not.toBeNull();
       // 拖动中顺序不变（松手才落位）
-      expect(tabOrder()).toEqual(["files-a", "git-a"]);
+      expect(tabOrder()).toEqual(["files-a", "file-1"]);
 
       fireEvent.pointerUp(from, { pointerId: 1, clientX: 180, clientY: 20 });
-      expect(tabOrder()).toEqual(["git-a", "files-a"]);
+      expect(tabOrder()).toEqual(["file-1", "files-a"]);
       expect(document.querySelector("[data-tab-caret]")).toBeNull();
 
       // 新顺序落盘：刷新页面接回来的还是拖过的这一份。
       const saved = JSON.parse(localStorage.getItem("ccweb-right-tabs") ?? "{}") as { tabs?: { id: string }[] };
-      expect(saved.tabs?.map((tab) => tab.id)).toEqual(["git-a", "files-a"]);
+      expect(saved.tabs?.map((tab) => tab.id)).toEqual(["file-1", "files-a"]);
     } finally {
       restore();
     }
@@ -988,8 +936,7 @@ describe("标签拖拽重排", () => {
     try {
       render(<RightSidebar cwd="/w" onClose={() => {}} />);
       openFiles();
-      openStart();
-      openGit();
+      openFile("a.ts");
       const from = tabEl(/^文件$/);
       fireEvent.pointerDown(from, { pointerId: 1, button: 0, buttons: 1, clientX: 10, clientY: 20, pointerType: "mouse" });
       fireEvent.pointerMove(from, { pointerId: 1, buttons: 1, clientX: 180, clientY: 20 });
@@ -997,7 +944,7 @@ describe("标签拖拽重排", () => {
       fireEvent.pointerMove(from, { pointerId: 1, buttons: 1, clientX: 180, clientY: 400 });
       expect(document.querySelector("[data-tab-caret]")).toBeNull();
       fireEvent.pointerUp(from, { pointerId: 1, clientX: 180, clientY: 400 });
-      expect(tabOrder()).toEqual(["files-a", "git-a"]);
+      expect(tabOrder()).toEqual(["files-a", "file-1"]);
     } finally {
       restore();
     }
@@ -1009,8 +956,7 @@ describe("标签拖拽重排", () => {
     try {
       render(<RightSidebar cwd="/w" onClose={() => {}} />);
       openFiles();
-      openStart();
-      openGit(); // git-a 是当前标签
+      openFile("a.ts"); // file-1 是当前标签
       const files = tabEl(/^文件$/);
       fireEvent.pointerDown(files, { pointerId: 1, button: 0, buttons: 1, clientX: 10, clientY: 20, pointerType: "mouse" });
       fireEvent.pointerUp(files, { pointerId: 1, clientX: 10, clientY: 20 });
@@ -1029,8 +975,7 @@ describe("标签拖拽重排", () => {
     try {
       render(<RightSidebar cwd="/w" onClose={() => {}} />);
       openFiles();
-      openStart();
-      openGit();
+      openFile("a.ts");
       const from = tabEl(/^文件$/);
       fireEvent.pointerDown(from, { pointerId: 2, buttons: 1, clientX: 10, clientY: 20, pointerType: "touch" });
       // 手指立刻横滑 30px：取消长按
@@ -1038,11 +983,11 @@ describe("标签拖拽重排", () => {
       act(() => {
         vi.advanceTimersByTime(600);
       });
-      // 之后拖到 git-a 后面也不该有提示线（长按已经被取消）
+      // 之后拖到 file-1 后面也不该有提示线（长按已经被取消）
       fireEvent.pointerMove(from, { pointerId: 2, buttons: 1, clientX: 180, clientY: 20, pointerType: "touch" });
       expect(document.querySelector("[data-tab-caret]")).toBeNull();
       fireEvent.pointerUp(from, { pointerId: 2, clientX: 180, clientY: 20 });
-      expect(tabOrder()).toEqual(["files-a", "git-a"]);
+      expect(tabOrder()).toEqual(["files-a", "file-1"]);
     } finally {
       restore();
       vi.useRealTimers();
@@ -1057,8 +1002,7 @@ describe("标签拖拽重排", () => {
     try {
       render(<RightSidebar cwd="/w" onClose={() => {}} />);
       openFiles();
-      openStart();
-      openGit();
+      openFile("a.ts");
       const from = tabEl(/^文件$/);
       fireEvent.pointerDown(from, { pointerId: 2, buttons: 1, clientX: 10, clientY: 20, pointerType: "touch" });
       act(() => {
@@ -1068,7 +1012,7 @@ describe("标签拖拽重排", () => {
       fireEvent.pointerMove(from, { pointerId: 2, buttons: 1, clientX: 180, clientY: 20, pointerType: "touch" });
       expect(document.querySelector("[data-tab-caret]")).not.toBeNull();
       fireEvent.pointerUp(from, { pointerId: 2, clientX: 180, clientY: 20 });
-      expect(tabOrder()).toEqual(["git-a", "files-a"]);
+      expect(tabOrder()).toEqual(["file-1", "files-a"]);
     } finally {
       restore();
       delete (navigator as { vibrate?: unknown }).vibrate;
@@ -1083,8 +1027,7 @@ describe("标签拖拽重排", () => {
     try {
       render(<RightSidebar cwd="/w" onClose={() => {}} />);
       openFiles();
-      openStart();
-      openGit();
+      openFile("a.ts");
       const from = tabEl(/^文件$/);
       fireEvent.pointerDown(from, { pointerId: 1, button: 0, buttons: 1, clientX: 90, clientY: 20, pointerType: "mouse" });
       // 拖到 40（第一个标签中线之前）→ 插槽 0，就是它自己那格
@@ -1094,7 +1037,7 @@ describe("标签拖拽重排", () => {
       fireEvent.pointerMove(from, { pointerId: 1, buttons: 1, clientX: 90, clientY: 20 });
       expect(document.querySelector("[data-tab-caret]")).toBeNull();
       fireEvent.pointerUp(from, { pointerId: 1, clientX: 90, clientY: 20 });
-      expect(tabOrder()).toEqual(["files-a", "git-a"]);
+      expect(tabOrder()).toEqual(["files-a", "file-1"]);
     } finally {
       restore();
     }
@@ -1107,21 +1050,20 @@ describe("标签拖拽重排", () => {
     const restore = stubLayout(260, 100);
     try {
       render(<RightSidebar cwd="/w" onClose={() => {}} />);
-      openFiles(); // A 栏
-      fireEvent.click(screen.getByLabelText("分栏"));
-      fireEvent.click(screen.getByRole("button", { name: /^Git/ })); // B 栏：git-b
-      // 两栏各有一颗「回到开始页」：要的是 B 栏那颗（DOM 里 A 栏的在前）。
-      fireEvent.click(screen.getAllByRole("button", { name: "回到开始页" })[1]);
-      fireEvent.click(screen.getByRole("button", { name: /执行轨迹/ })); // B 栏再来一个：trace-b
+      openFiles(); // A 栏：files-a
+      split(); // B 栏停在开始页，焦点也交给 B 栏
+      openFile("x.ts"); // B 栏：file-1
+      openFile("y.ts"); // B 栏：file-2
+      expect(tabOrder()).toEqual(["files-a", "file-1", "file-2"]);
 
-      const from = tabEl(/^Git$/);
+      const from = tabEl(/^x\.ts$/);
       fireEvent.pointerDown(from, { pointerId: 1, button: 0, buttons: 1, clientX: 10, clientY: 20, pointerType: "mouse" });
       // 拖到 B 栏第二个标签之后
       fireEvent.pointerMove(from, { pointerId: 1, buttons: 1, clientX: 180, clientY: 20 });
       fireEvent.pointerUp(from, { pointerId: 1, clientX: 180, clientY: 20 });
 
-      // A 栏的文件标签没被卷进来：B 栏自己换了顺序，A 栏仍是 files-a
-      expect(tabOrder()).toEqual(["files-a", "trace-b", "git-b"]);
+      // A 栏的文件面板标签没被卷进来：B 栏自己换了顺序，A 栏仍是 files-a
+      expect(tabOrder()).toEqual(["files-a", "file-2", "file-1"]);
     } finally {
       restore();
     }
@@ -1132,16 +1074,15 @@ describe("标签拖拽重排", () => {
     const restore = stubLayout();
     try {
       render(<RightSidebar cwd="/w" onClose={() => {}} />);
-      openFiles();
-      openStart();
-      openGit(); // git-a 当前
+      openFiles(); // files-a（当前选中）
+      openFile("a.ts"); // file-1
       const from = tabEl(/^文件$/);
       fireEvent.pointerDown(from, { pointerId: 1, button: 0, buttons: 1, clientX: 10, clientY: 20, pointerType: "mouse" });
       fireEvent.pointerMove(from, { pointerId: 1, buttons: 1, clientX: 180, clientY: 20 });
       fireEvent.pointerUp(from, { pointerId: 1, clientX: 180, clientY: 20 });
       fireEvent.click(screen.getByRole("button", { name: /^文件$/ }));
-      // git-a 仍是当前标签（松手补的那次 click 被吞掉）
-      expect(screen.getByRole("button", { name: /^Git$/ }).getAttribute("aria-pressed")).toBe("true");
+      // file-1 仍是当前标签（松手补的那次 click 被吞掉）
+      expect(screen.getByRole("button", { name: "a.ts" }).getAttribute("aria-pressed")).toBe("true");
     } finally {
       restore();
     }

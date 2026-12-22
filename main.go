@@ -503,6 +503,27 @@ func (a *app) routes(mux *http.ServeMux) {
 		}))
 	}
 
+	// 未注册的 /api/* 一律 404 + JSON，**不能掉到末尾的 handleStatic**。
+	//
+	// 为什么单独拦这一层：handleStatic 对未知路径回落 index.html + **200**（SPA
+	// 深链需要它），而 `apiFetch` 只在 `!res.ok` 时抛错——于是「后端没有这个接口」
+	// 会被伪装成「接口成功、返回了一整页 HTML」。调用方拿到一个字符串当对象用，
+	// 表现成面板空白或数据错乱，而不是一句「接口不存在」，最难查（`/api/schedules`
+	// 漏注册当初就是这么发现的，见上面那条注释）。
+	//
+	// 逐个补 503 占位（下面那张表）只能管住已知的那几条，新增一个前端调用就再踩
+	// 一次；这里按 `/api/` 子树兜底，任何漏注册当场暴露成明确错误。
+	//
+	// 上面已注册的路径（含 `/api/im/hook/` 这类子树）都比 `/api/` 更具体，
+	// ServeMux 按最长前缀优先匹配，不会被这里盖掉——api_fallback_test 钉住这点。
+	//
+	// 与 503 那张表的分工：503 = 「我们知道这个接口、刻意先不做，前端会优雅降级」；
+	// 404 = 「没人注册过这条路径」，多半是写错名字或对应功能已经下线（如 /api/git/*、
+	// /api/terminal/slots：前端还留着实现，后端从来没有）。
+	mux.HandleFunc("/api/", g(func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, "此接口在当前后端不存在："+r.URL.Path, http.StatusNotFound)
+	}))
+
 	mux.HandleFunc("/", a.handleStatic)
 }
 

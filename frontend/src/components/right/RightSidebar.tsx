@@ -1,21 +1,16 @@
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useT } from "../../lib/i18n";
 import { useSidebarStore } from "../../store/useSidebarStore";
 import { FilesPanel } from "./FilesPanel";
-import { GitPanel } from "./GitPanel";
-import { TracePanel } from "./TracePanel";
 import {
   IconClose,
   IconExitFullscreen,
   IconFolder,
   IconFullscreen,
-  IconGitBranch,
   IconPanel,
   IconPlus,
   IconSubagent,
   IconSplit,
-  IconTerminal,
-  IconTrace,
   IconUnsplit,
 } from "../common/Icons";
 import { SubagentPanel } from "./SubagentPanel";
@@ -23,10 +18,8 @@ import { FileTabPanel } from "./FileTabPanel";
 import { FileIcon } from "../common/FileIcon";
 import { useAppStore } from "../../store/useAppStore";
 import {
-  MAX_TERMINALS,
   loadRightTabs,
   maxFileSeq,
-  maxTermSeq,
   moveTabTo,
   restoreTabs,
   saveRightTabs,
@@ -36,8 +29,6 @@ import {
   type RightTabKind as TabKind,
 } from "../../lib/rightTabs";
 import { relativeToWorkspace } from "../../lib/filePath";
-
-const TerminalView = lazy(() => import("./TerminalView"));
 
 /*
  * 路径折算走 `lib/filePath.relativeToWorkspace`（工具卡片显示的相对路径也是它），
@@ -162,10 +153,7 @@ export function revealTabInStrip(strip: HTMLElement | null, el: HTMLElement | nu
 
 const KIND_ICON = {
   files: IconFolder,
-  git: IconGitBranch,
-  terminal: IconTerminal,
   subagent: IconSubagent,
-  trace: IconTrace,
   /** 文件标签的图标按扩展名给（`FileIcon`），这个只是兜底。 */
   file: IconFolder,
 } as const;
@@ -290,7 +278,6 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
   /** 当前这排标签属于哪个 cwd：换工作区时两者会短暂不一致，靠它挡住半截存档。 */
   const [tabsCwd, setTabsCwd] = useState("");
   const restored = useRef(false);
-  const termSeq = useRef(0);
   const drag = useRef<{ startX: number; startWidth: number } | null>(null);
   const splitDrag = useRef<{ startX: number; startRatio: number; width: number } | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -320,7 +307,7 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
   /** 标签实际落在哪一栏：不分栏时所有标签都按 `a` 渲染。 */
   const paneOf = (tab: Tab): PaneId => (splitActive ? tab.pane : "a");
 
-  /** 文件 / Git / 子代理在**每一栏各占一份**，id 带栏后缀；终端每次新建，id 已唯一。 */
+  /** 文件 / 子代理在**每一栏各占一份**，id 带栏后缀；文件标签每次新建，id 已唯一。 */
   const scopedId = (base: string, pane: PaneId) => `${base}-${pane}`;
 
   /** 某一栏当前激活的标签；引用的标签不在这一栏时按「开始页」处理。 */
@@ -337,8 +324,7 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
   };
 
   /** 标签标题：跟随界面语言（存档里那份是上次渲染时的语言，别照抄）。 */
-  const tabLabel = (kind: TabKind): string =>
-    kind === "files" ? t("文件", "Files") : kind === "git" ? "Git" : t("轨迹", "Trace");
+  const tabLabel = (kind: TabKind): string => (kind === "files" ? t("文件", "Files") : "");
 
   // 从存档恢复这一排标签，**只在第一次拿到 cwd 时**做一次。
   //
@@ -365,9 +351,7 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
     // （表现就是「分栏之后刷新，分栏没了」）。与 `splitOff` 同一条处理：撑到能放下。
     if (state.split) applyWidth(Math.max(readWidth(), SPLIT_MIN_WIDTH));
     setFocused(state.activeB && !state.activeA ? "b" : "a");
-    // 新终端接着往后编号，不撞上刚恢复的那几个。
-    termSeq.current = maxTermSeq(state.tabs);
-    // 文件标签同理：接着存档里的最大序号往下编，新开的不会撞上恢复出来的 id。
+    // 文件标签接着存档里的最大序号往下编，新开的不会撞上恢复出来的 id。
     fileSeq.current = maxFileSeq(state.tabs);
     // 只认「第一次拿到 cwd」这一件事；t 变化（切语言）不该再恢复一遍存档。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -433,9 +417,8 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
 
   // 工作区切换 / 侧栏重新可见时刷新一次数据；所有面板都读同一份 store。
   //
-  // 换工作区时必须**结束**终端与子代理标签：旧 shell 的 cwd 已经不成立，
-  // 而 TerminalView 的建连 effect 依赖 cwd，留着标签只会让它静默重启一个新 shell ——
-  // scrollback 全丢，连隐藏的标签也会起一个用户没要求的新进程。
+  // 换工作区时必须**结束**子代理与文件标签：前者只在那条对话里成立，后者的
+  // `tab.path` 是相对旧工作区写的（见下面 `kept` 那一段）。
   //
   // 「重新可见」也要刷新：右侧栏收起现在是只隐藏不卸载（见 RightSidebarDock），
   // 不再靠重新挂载来重拉数据。不补这一步的话，收着侧栏时文件变了、分支切了，
@@ -456,17 +439,15 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
     }
     if (!cwdChanged && !becameVisible) return;
     if (cwdChanged) {
-      termSeq.current = 0;
-      // 文件 / Git 标签各自留在原来那一栏（换工作区不该把两栏收成一栏）。
+      // 文件面板标签各自留在原来那一栏（换工作区不该把两栏收成一栏）。
       //
-      // 终端、子代理与**文件标签**都结束：
-      //   - 终端：旧 shell 的 cwd 已经不成立（见上面那段）；
+      // 子代理与**文件标签**都结束：
       //   - 文件：`tab.path` 是**相对旧工作区**的写法，留着它 `FileTabPanel` 会拿
       //     新 cwd + 旧相对路径去读另一个目录里的同名文件——标签标题还是那个名字，
       //     内容却换了一棵树；而且同一个相对路径在新工作区点开时会被按「已经开着」
       //     切过去，永远看不到真正的那个文件。存档本来就是按 cwd 分开记的
       //     （`lib/rightTabs`），回到旧工作区时它自己会回来。
-      const kept = tabs.filter((tab) => tab.kind === "files" || tab.kind === "git");
+      const kept = tabs.filter((tab) => tab.kind === "files");
       setTabs(kept);
       // 这排标签从此归新工作区：不更新的话落盘会一直被 `tabsCwd !== cwd` 挡住。
       setTabsCwd(cwd);
@@ -538,17 +519,6 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
       }
       return next;
     });
-  };
-
-  /**
-   * 轨迹里点「模型请求 / 工具 / 步骤」之后：把挡住对话区的那层收掉。
-   *
-   * 那次点击的全部意义是「带我去看那一条」——对话区在后面已经滚过去了，
-   * 但移动端（抽屉）与桌面全屏下整块面板盖在对话上面，用户看到的只是「点了没反应」。
-   * 停靠模式下侧栏本来就不遮挡对话区，收起来反而把用户正在看的东西藏掉，所以不动它。
-   */
-  const closeOnJump = () => {
-    if (!docked || fullActive) onClose();
   };
 
   const onResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -643,25 +613,15 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
   };
 
   /**
-   * 打开标签：文件 / Git / 子代理在**每一栏各占一份**，终端每次新建。
+   * 打开标签：文件 / 子代理在**每一栏各占一份**，文件标签每次新建。
    *
    * 分栏时目标栏默认是**当前聚焦的那一栏**：点哪一栏的卡片就在哪一栏打开。
    * 同一种面板在另一栏里开着**不搬过来**——搬走会让那一栏突然空掉，用户看到的
-   * 就是「分栏后还是只能同时看一个面板」；而两栏各开一份文件 / Git 本来就有用
+   * 就是「分栏后还是只能同时看一个面板」；而两栏各开一份文件本来就有用
    * （左边浏览、右边预览另一个）。同一栏里已经开着才切过去。
    */
   const openTab = (kind: TabKind, pane?: PaneId): PaneId => {
     const target: PaneId = splitActive ? (pane ?? focused) : "a";
-    if (kind === "terminal") {
-      if (tabs.filter((tab) => tab.kind === "terminal").length >= MAX_TERMINALS) return target;
-      termSeq.current += 1;
-      const n = termSeq.current;
-      const id = `term-${n}`;
-      // 第一个叫 bash，之后编号；序号单调递增，关掉中间那个也不会重排。
-      setTabs((prev) => [...prev, { id, kind: "terminal", label: n === 1 ? "bash" : `bash ${n}`, pane: target }]);
-      setActiveFor(target, id);
-      return target;
-    }
     const id = scopedId(kind, target);
     if (!tabs.some((tab) => tab.id === id)) {
       setTabs((prev) => [...prev, { id, kind, label: tabLabel(kind), pane: target }]);
@@ -1041,9 +1001,9 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
   /**
    * 两栏并回一栏（点「并回左栏」、窗口变窄或面板被拖窄）。
    *
-   * 文件 / Git / 子代理的 id 带栏后缀，并栏时要改回 `-a`；A 栏已经有同一种面板时
+   * 文件 / 子代理的 id 带栏后缀，并栏时要改回 `-a`；A 栏已经有同一种面板时
    * 丢掉 B 栏那份副本（一栏里只留一份，否则「打开文件」会不知道切哪一份）。
-   * 终端 id 不变、只改归属：元素不搬家，PTY 不会被 SIGHUP。
+   * 文件标签 id 不变、只改归属：元素不搬家，重挂等于重读一遍文件。
    */
   const foldPanes = () => {
     const next: Tab[] = [];
@@ -1053,9 +1013,9 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
         next.push(tab);
         continue;
       }
-      // 终端与文件标签的 id 不带栏后缀（同一个文件/终端只有一份，id 已唯一），
-      // 并栏时只改归属，元素不搬家（重挂 = 关掉 PTY / 重读文件）。
-      if (tab.kind === "terminal" || tab.kind === "file") {
+      // 文件标签的 id 不带栏后缀（同一个文件只有一份，id 已唯一），
+      // 并栏时只改归属，元素不搬家（重挂 = 重读文件）。
+      if (tab.kind === "file") {
         next.push({ ...tab, pane: "a" });
         continue;
       }
@@ -1073,7 +1033,7 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
     setActiveA(keepA || fromB || next[0]?.id || "");
   };
 
-  // 顺序沿用原来的习惯：文件、Git 排在前面，新入口接在 Git 后面。
+  // 开始页只有一张卡（Git / 终端 / 轨迹已下线）；新入口接在这里。
   const startCards: { kind: TabKind; title: string; desc: string; icon: typeof IconFolder; tone: string }[] = [
     {
       kind: "files",
@@ -1167,9 +1127,9 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
           )}
         </div>
         {/* 固定动作区（不跟着标签横向滚动）。
-            `+` = 回到开始页，不是下拉菜单：四个入口已经在那四张卡片上，再摆一份
+            `+` = 回到开始页，不是下拉菜单：入口已经在那张卡片上，再摆一份
             菜单等于同一件事两个入口；这一栏已经在开始页时不显示它。
-            **它必须在滚动容器外面**（对齐 DSH 的 panel chrome）：终端一多，标签条
+            **它必须在滚动容器外面**（对齐 DSH 的 panel chrome）：标签一多，标签条
             横向滚出去之后，`+` 跟着消失就再也回不到开始页了。 */}
         <div className="flex shrink-0 items-center gap-0.5 pr-1">
           {current !== "" && (
@@ -1237,7 +1197,7 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
     );
   };
 
-  /** 一栏的开始页：四张功能卡片，点哪张就在这一栏开哪个标签。 */
+  /** 一栏的开始页：功能卡片，点哪张就在这一栏开哪个标签。 */
   const renderStartPage = (pane: PaneId) => {
     if (activeOf(pane) !== "") return null;
     const box = splitActive ? (pane === "a" ? "absolute inset-y-0 left-0" : "absolute inset-y-0 right-0") : "absolute inset-0";
@@ -1395,21 +1355,8 @@ export function RightSidebar({ cwd, onClose, visible = true }: Props) {
                   {tab.kind === "file" && (
                     <FileTabPanel cwd={cwd} path={tab.path ?? ""} active={on} />
                   )}
-                  {tab.kind === "git" && <GitPanel cwd={cwd} active={on} />}
-                  {tab.kind === "trace" && <TracePanel active={on} onJump={closeOnJump} />}
                   {tab.kind === "subagent" && tab.agentId && (
                     <SubagentPanel sessionId={tab.sessionId ?? ""} agentId={tab.agentId} />
-                  )}
-                  {tab.kind === "terminal" && (
-                    <Suspense
-                      fallback={
-                        <div className="flex h-full items-center justify-center text-[12px] text-muted">
-                          {t("正在加载终端…", "Loading terminal…")}
-                        </div>
-                      }
-                    >
-                      <TerminalView cwd={cwd} active={on} />
-                    </Suspense>
                   )}
                 </div>
               );

@@ -6,17 +6,21 @@
 // 「关掉只隐藏不卸载」管的是**同一次页面生命周期**内的开合，管不到重新加载。
 //
 // 边界（写在这里，免得下次有人顺手放宽）：
-//   - **按 cwd 记一份**：标签是工作区的东西（文件 / Git 对着 cwd，终端的 shell 也在
-//     这个目录里起来），换工作区之后再刷新不该把旧目录的那一排搬到新目录上；
-//   - **终端只恢复成新 shell**：刷新时 WS 已断开，后端 PTY 随之结束，scrollback 与
-//     跑着的命令都回不来——恢复的是这个**标签位**，不是那个进程；
+//   - **按 cwd 记一份**：标签是工作区的东西（文件面板对着 cwd，文件标签存的也是
+//     相对它的写法），换工作区之后再刷新不该把旧目录的那一排搬到新目录上；
 //   - **子代理标签带 sessionId**：它只在那条对话里成立，恢复时由调用方按当前对话
 //     过滤（`restoreTabs` 的 `activeSession`），不属于当前对话的直接丢掉，否则右栏会
 //     挂着上一段对话的子代理转录；
 //   - **localStorage 里的东西不可信**：id / kind / pane 一律按 kind + pane 重建，
-//     不照抄存档里的串；份数、终端数量、比例都夹在合法区间里。
+//     不照抄存档里的串；份数、比例都夹在合法区间里。
+//
+// **Git / 终端 / 执行轨迹三种标签已下线**（开始页只剩「工作区文件」一张卡）。
+// 下线时**类型与 `KINDS` 必须一起删**：`KINDS` 是存档的运行时白名单，只删类型的
+// 话旧存档里那三种条目照样解析得出来，而渲染分支已经没了——用户会得到一个点了
+// 什么都看不到的空标签。留在 `KINDS` 之外即在 `parseTab` 阶段丢掉，旧存档因此
+// 自然收敛，不需要写迁移代码。
 
-export type RightTabKind = "files" | "git" | "terminal" | "subagent" | "trace" | "file";
+export type RightTabKind = "files" | "subagent" | "file";
 /** 分栏后的两栏；不分栏时所有标签都算在 `a` 栏。 */
 export type RightPane = "a" | "b";
 
@@ -48,18 +52,10 @@ export interface RightTabsState {
 }
 
 const STORAGE_KEY = "ccweb-right-tabs";
-/**
- * 一个页面最多开几个终端标签。
- *
- * **不是后端的那个数**：后端 `gateway.maxTerminals` = 32 是「同一进程」的槽位，
- * 多设备、分栏加起来共享；这里是单页面自己愿摆几排标签。别把两边改成同一个常量
- * （改一边看不出问题，另一边的上限就跟着漂）。
- */
-export const MAX_TERMINALS = 8;
 /** 存档本身的份数上限（只防一份被写坏的存档把界面撑爆）。 */
 const MAX_TABS = 32;
-const KINDS: readonly RightTabKind[] = ["files", "git", "terminal", "subagent", "trace", "file"];
-const TERM_ID = /^term-(\d{1,4})$/;
+/** 存档的运行时白名单：不在这里的一律在 parse 阶段丢掉（见文件头的说明）。 */
+const KINDS: readonly RightTabKind[] = ["files", "subagent", "file"];
 const FILE_ID = /^file-(\d{1,4})$/;
 
 const isPane = (value: unknown): value is RightPane => value === "a" || value === "b";
@@ -73,13 +69,6 @@ function parseTab(raw: unknown): RightTab | null {
   if (!raw || typeof raw !== "object") return null;
   const v = raw as Record<string, unknown>;
   if (!isKind(v.kind) || !isPane(v.pane)) return null;
-  if (v.kind === "terminal") {
-    const hit = TERM_ID.exec(text(v.id));
-    if (!hit) return null;
-    const id = `term-${hit[1]}`;
-    // 名字是 `bash` / `bash 2`…：空串会被渲染成一个只有图标的空标签。
-    return { id, kind: "terminal", label: text(v.label, 40) || "bash", pane: v.pane };
-  }
   if (v.kind === "file") {
     const hit = FILE_ID.exec(text(v.id));
     const path = text(v.path, 4096);
@@ -107,7 +96,7 @@ function parseTab(raw: unknown): RightTab | null {
       agentId,
     };
   }
-  // 文件 / Git / 轨迹在每一栏各占一份：id 由 kind + pane 决定，标题按当前语言给
+  // 文件面板在每一栏各占一份：id 由 kind + pane 决定，标题按当前语言给
   // （调用方填，见 `restoreTabs`），存档里那一份可能是切换语言之前的。
   return { id: `${v.kind}-${v.pane}`, kind: v.kind, label: "", pane: v.pane };
 }
@@ -120,15 +109,10 @@ export function parseRightTabs(raw: unknown): RightTabsState | null {
   if (!cwd) return null;
   const tabs: RightTab[] = [];
   const seen = new Set<string>();
-  let terminals = 0;
   for (const item of Array.isArray(v.tabs) ? v.tabs : []) {
     if (tabs.length >= MAX_TABS) break;
     const tab = parseTab(item);
     if (!tab || seen.has(tab.id)) continue;
-    if (tab.kind === "terminal") {
-      if (terminals >= MAX_TERMINALS) continue;
-      terminals += 1;
-    }
     seen.add(tab.id);
     tabs.push(tab);
   }
@@ -165,7 +149,7 @@ export function saveRightTabs(state: RightTabsState): void {
 export interface RestoreContext {
   /** 当前打开的对话 id；子代理标签只在这条对话里成立。 */
   activeSession: string | null;
-  /** 文件 / Git / 轨迹的标题（跟随界面语言，不照抄存档里那份）。 */
+  /** 文件面板的标题（跟随界面语言，不照抄存档里那份）。 */
   label: (kind: RightTabKind) => string;
 }
 
@@ -188,7 +172,7 @@ export function restoreTabs(saved: RightTabsState | null, ctx: RestoreContext): 
       tabs.push({ ...tab, label: tab.path.split("/").pop() || tab.path });
       continue;
     }
-    tabs.push(tab.kind === "files" || tab.kind === "git" || tab.kind === "trace" ? { ...tab, label: ctx.label(tab.kind) } : tab);
+    tabs.push(tab.kind === "files" ? { ...tab, label: ctx.label(tab.kind) } : tab);
   }
   // 一条都不剩就当作「没有可恢复的」：开始页照旧，也不必把分栏状态接回来。
   if (tabs.length === 0) return null;
@@ -240,17 +224,7 @@ export function moveTabTo(ids: readonly string[], id: string, slot: number): str
   return next;
 }
 
-/** 存档里终端标签的最大序号：新终端接着往后编号，不撞上已经恢复的那几个。 */
-export function maxTermSeq(tabs: readonly RightTab[]): number {
-  let max = 0;
-  for (const tab of tabs) {
-    const hit = TERM_ID.exec(tab.id);
-    if (hit) max = Math.max(max, Number(hit[1]));
-  }
-  return max;
-}
-
-/** 存档里文件标签的最大序号：新文件标签接着往后编号（与终端同一条规矩）。 */
+/** 存档里文件标签的最大序号：新文件标签接着往后编号，不撞上恢复出来的 id。 */
 export function maxFileSeq(tabs: readonly RightTab[]): number {
   let max = 0;
   for (const tab of tabs) {
