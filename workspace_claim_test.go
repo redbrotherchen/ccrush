@@ -167,6 +167,46 @@ func TestReclaimSurvivesCrushFailure(t *testing.T) {
 	}
 }
 
+// TestWorkspaceReadDoesNotReclaim 确认日常读工作区列表不会触发整表 re-claim。
+// 曾经 workspacePayload 在列表为空时补 claim 一次；前端/客户端周期性刷新时
+// 这会变成每分钟一条 `re-claim 完成` 的后台写，实测把日志刷满。
+func TestWorkspaceReadDoesNotReclaim(t *testing.T) {
+	var mu sync.Mutex
+	claims := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/workspaces" && r.Method == http.MethodPost {
+			mu.Lock()
+			claims++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ws-1","path":"/tmp"}`))
+			return
+		}
+		if r.URL.Path == "/v1/workspaces" && r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	a := newClaimTestApp(t, srv.URL)
+	a.rememberAuthorizedDir(t.TempDir())
+
+	for i := 0; i < 3; i++ {
+		if _, err := a.workspacePayload(context.Background()); err != nil {
+			t.Fatalf("读取工作区失败：%v", err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if claims != 0 {
+		t.Fatalf("读工作区列表不应触发 re-claim，实际发了 %d 次 POST", claims)
+	}
+}
+
 // TestDirsRemoveReturnsList 是「撤销授权」的回归测试。
 //
 // 曾经的 bug：handleDirsRemove 结尾回头调 handleDirs，而撤销是 POST，于是

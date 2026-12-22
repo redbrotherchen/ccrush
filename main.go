@@ -175,11 +175,12 @@ func main() {
 	// 那时行为与旧版一致（只连外部引擎），见 engine.go 顶部注释。
 	a.engine = newEngineManager(a, *flagCrushBin)
 
-	// 这里**不再**起 re-claim 轮询。工作区由两步各管一段：
-	//   1. ccrush：拉起引擎后 claim 一次（`-workspace` 的默认目录 + state.json
-	//      里的授权清单），之后只在真正需要时按需补 claim（读列表为空、用户
-	//      添加目录、引擎崩溃被拉起之后），见 workspace_claim.go；
-	//   2. cmd/main 的 start/stop/status：完全不碰 claim，只管进程。
+	// 这里**不再**起 re-claim 轮询。整表 re-claim 只在三个时刻跑一次：
+	//   1. ccrush 启动（engine.ensureEngine 拉起/接管引擎后）；
+	//   2. 服务面板手动 start / reload，以及引擎崩溃被本服务拉起后的认领；
+	//   3. 用户添加新工作区（handleWorkspaceAdd 当场 claim 该目录）。
+	// 日常读工作区列表、WS tick、IM 入站、模型视图读取都不再跑整表 re-claim，
+	// 需要时只针对单个 path 补认领（幂等），避免周期性刷新把启动动作变成后台写。
 	// 安装脚本也不再 claim：crush 的工作区注册表不持久化，安装期临时起一个
 	// crush、claim 完再杀掉，等于没做（详见 install_callback 第 6 节）。
 	// 定时轮询会把一次性启动动作变成永久后台写，日志被空转刷满。

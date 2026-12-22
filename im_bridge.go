@@ -333,19 +333,19 @@ func (b *imBridge) startTurn(in imInbound, key string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 
-		// 【关键】crush 重启后 workspace registry 是空的，re-claim 只在有人访问
-		// web 工作区页/启动服务时才触发。IM 消息可能先于这两者到达——
-		// 早先这里直接返回「取工作区失败」，消息就被丢了（真机复现）。
-		// 现在失败时主动 reclaim 一次授权目录，再取 workspace。
+		// 【关键】crush 重启后 workspace registry 是空的，整表 re-claim 只在
+		// ccrush 启动、服务面板 start/reload、添加工作区三个时刻做。IM 消息
+		// 若先于这些时刻到达，这里只针对 preferred 路径单点补认领一次
+		// （CreateWorkspace 幂等），避免每条入站消息都触发整表 re-claim。
 		wsID, _, err := b.app.workspace(ctx)
-		if err != nil {
-			if n := b.app.reclaimWorkspaces(ctx); n > 0 {
+		if err != nil && b.app.preferPath != "" {
+			if _, cerr := b.app.crush.CreateWorkspace(ctx, b.app.preferPath, claimClientID); cerr == nil {
 				wsID, _, err = b.app.workspace(ctx)
 			}
-			if err != nil {
-				abandon("取工作区失败：" + err.Error())
-				return
-			}
+		}
+		if err != nil {
+			abandon("取工作区失败：" + err.Error())
+			return
 		}
 
 		sid, err := b.sessionFor(ctx, wsID, in)

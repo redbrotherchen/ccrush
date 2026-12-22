@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -196,9 +197,12 @@ func (a *app) readModelsView(ctx context.Context) *modelsView {
 		wsID, _, err := a.workspace(ctx)
 		if err != nil {
 			lastErr = err
-			// 工作区表空了多半是 crush 重启后没重新 claim：补一次再读。
-			if n := a.reclaimWorkspaces(ctx); n > 0 {
-				continue
+			// 工作区表空了多半是 crush 重启后没重新 claim：只针对 preferred
+			// 路径单点补认领一次（幂等），不刷整表 re-claim。
+			if p := strings.TrimSpace(a.preferPath); p != "" {
+				if _, cerr := a.crush.CreateWorkspace(ctx, filepath.Clean(p), claimClientID); cerr == nil {
+					continue
+				}
 			}
 			break
 		}

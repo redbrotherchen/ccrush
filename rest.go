@@ -269,16 +269,9 @@ func (a *app) workspacePayload(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 
-	// 列表为空说明 crush 的注册表丢了（它重启过、崩溃被拉起，或升级换了进程）。
-	// 这是**按需协商**的落点：只有真的读不到工作区时才补 claim 一次，
-	// 而不是像以前那样每 30 秒无脑刷一遍。claim 幂等，补完重读即可。
-	if len(list) == 0 {
-		if n := a.reclaimWorkspaces(ctx); n > 0 {
-			if again, err2 := a.crush.ListWorkspaces(ctx); err2 == nil {
-				list = again
-			}
-		}
-	}
+	// 只读列表：不在读路径上补 re-claim。整表认领只在启动、服务面板
+	// start/reload、添加新工作区三个时刻做，避免前端/客户端周期性刷新时
+	// 把一次性的启动动作变成永久后台写（实测每分钟一条 re-claim 完成）。
 
 	a.mu.Lock()
 	hidden := make(map[string]bool, len(a.state.HiddenWorkspaces))

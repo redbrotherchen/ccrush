@@ -143,8 +143,9 @@ func maybeTransient(err error) error {
 
 
 // resolveWorkspace 按 path 在工作区列表里找回 wsID；找不到就针对这一个 path
-// 补一次 claim 再找（引擎重启后注册表是空的，reclaimWorkspaces 只在整表为空时
-// 才跑，救不了「单个 path 掉出去」的情况）。
+// 补一次 claim 再找。整表 re-claim 只在启动、服务面板 start/reload、添加
+// 工作区三个时刻做，救不了「单个 path 掉出去」的情况，也不该在定时任务
+// 投递时被反复触发。
 func (sr *scheduleRunner) resolveWorkspace(ctx context.Context, path string) (string, error) {
 	list, err := sr.app.crush.ListWorkspaces(ctx)
 	if err != nil {

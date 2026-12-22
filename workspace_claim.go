@@ -105,8 +105,13 @@ func (a *app) authorizedDirs() []string {
 
 // reclaimWorkspaces 把授权清单里的目录逐个 claim 回来。
 //
-// 幂等：crush 对同一个 path 重复 claim 返回同一个 workspace id，所以启动、
-// 重载、以及兜底轮询都可以无脑调用。
+// 幂等：crush 对同一个 path 重复 claim 返回同一个 workspace id。
+//
+// **只在三个时刻调用**：ccrush 启动（engine.ensureEngine）、服务面板手动
+// start/reload（service_api.runEngineAction）、添加新工作区（handleWorkspaceAdd）。
+// 日常工作区的读取、WS tick、IM 入站、模型视图读取一律不跑整表 re-claim：
+// 早先那些「按需补 claim」在页面/客户端定期刷新时会反复触发，实测每分钟一条
+// `re-claim 完成`，把一次性启动动作变成永久后台写、日志噪音盖过真信号。
 //
 // 跳过不存在的目录而不算失败：用户可能从飞牛或 SSH 里删掉了一个目录，那种
 // 情况下不该让整次启动"失败"，也不该把这条记录悄悄删掉（目录可能只是暂时
@@ -134,13 +139,15 @@ func (a *app) reclaimWorkspaces(ctx context.Context) int {
 	return claimed
 }
 
-// 说明：这里**故意没有定时轮询**。
+// 说明：这里**故意没有定时轮询**，也没有「读列表为空就补 claim」的兜底。
 //
 // 早先有个 loopReclaim 每 30 秒把整份清单重新 claim 一遍，用来盖住两种边角：
 // crush 崩溃被看护逻辑拉起、用户绕过本应用重启了 crush。代价是它把
 // 「一次性的启动动作」变成了「永不停止的后台写」，日志里每 30 秒刷一行
 // re-claim 完成，既掩盖了真正的问题，也让排查噪音盖过信号。
 //
-// 现在改成「按需协商」：crush 的工作区注册表空了，ccrush 在真正需要它的
-// 那一刻（读工作区列表、用户添加目录、用户手动重载 crush）补一次即可。
-// 幂等仍然成立，重复调用安全，只是不再有无人触发的空转。
+// 后来去掉了定时轮询，但保留了「workspacePayload 列表为空 / IM 入站失败 /
+// readModelsView 失败」等按需补 claim，结果页面或客户端一刷新仍会周期性触发
+// 整表 re-claim（实测每分钟一条）。现在收紧为只在：ccrush 启动、服务面板
+// start/reload（含引擎崩溃被本服务拉起后的认领）、添加新工作区时跑一次；
+// 其余需要某个具体 path 的地方只针对该 path 单点补认领（幂等），不刷整表。
