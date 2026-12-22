@@ -6,7 +6,7 @@
 //      POST /api/skills/import，前端不碰宿主文件。
 //
 // 目标工作区与页面上的那个下拉是同一个状态：这里换了，背后的列表也跟着切，
-// 保存时写的就是用户眼前那个 `.claude/skills`。
+// 保存时写的就是用户眼前那个 `.crush/skills`（后端新建/覆盖的落点就是它）。
 
 import { useEffect, useRef, useState } from "react";
 import { useT } from "../../lib/i18n";
@@ -260,10 +260,10 @@ export function SkillImportDialog({ open, onClose, target, onTargetChange, exist
             </div>
           )}
         </div>
-        <p className="truncate font-mono text-[10.5px] text-faint" title={scope === "project" ? (target ? `${target}/.claude/skills` : "") : undefined}>
+        <p className="truncate font-mono text-[10.5px] text-faint" title={scope === "project" ? (target ? `${target}/.crush/skills` : "") : undefined}>
           {scope === "project"
             ? target
-              ? t(`写入 ${target}/.claude/skills`, `Writes to ${target}/.claude/skills`)
+              ? t(`写入 ${target}/.crush/skills`, `Writes to ${target}/.crush/skills`)
               : t("先选一个工作区，才能导入项目技能", "Pick a workspace first to import project skills")
             : t("写入个人技能目录（所有会话可见）", "Writes to the personal skills directory (all sessions)")}
         </p>

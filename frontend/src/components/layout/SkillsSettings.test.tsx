@@ -178,7 +178,7 @@ describe("SkillsSettings", () => {
     fireEvent.click(screen.getByRole("option", { name: "项目" }));
     fireEvent.click(screen.getByRole("button", { name: "目标工作区" }));
     fireEvent.click(screen.getByRole("option", { name: /other/ }));
-    expect(screen.getByText(/写入 \/data\/other\/\.claude\/skills/)).toBeTruthy();
+    expect(screen.getByText(/写入 \/data\/other\/\.crush\/skills/)).toBeTruthy();
     // 目标换到别的工作区，列表跟着重新加载。
     await waitFor(() => expect(load).toHaveBeenCalledWith("/data/other"));
 

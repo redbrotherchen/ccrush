@@ -67,8 +67,10 @@ describe("设置 → CLI → 配置写入", () => {
   });
 
   it("改数字后保存，按 scope+key+value 提交并重拉", async () => {
+    // PUT 会被 `apiFetch` 降级成 POST（`degradeUnsupportedMethod`：老 WebView 发不出
+    // PATCH/PUT 的请求体，`/api/runtime/config` 在后端同时接受这两种方法）。
     const calls = stubFetch((method) =>
-      method === "PUT"
+      method === "POST"
         ? { body: { scope: 1, key: "options.request_timeout", value: 1200 } }
         : { body: { scope: 1, keys: ROWS } },
     );
@@ -80,7 +82,7 @@ describe("设置 → CLI → 配置写入", () => {
     await act(async () => {
       fireEvent.click(screen.getAllByRole("button", { name: "保存" })[0]);
     });
-    const put = calls.find((c) => c.method === "PUT");
+    const put = calls.find((c) => c.method === "POST");
     expect(put?.path).toBe("/api/runtime/config");
     expect(put?.body).toEqual({ scope: 1, key: "options.request_timeout", value: 1200 });
     // 保存后必须重新拉一次：上游对非法值静默丢弃，只看我们的 200 会假装成功。
@@ -98,7 +100,7 @@ describe("设置 → CLI → 配置写入", () => {
     await act(async () => {
       fireEvent.click(screen.getAllByRole("button", { name: "保存" })[0]);
     });
-    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
     expect(screen.getByText(/请先填写内容|这一项需要数字/)).toBeInTheDocument();
   });
 
@@ -129,7 +131,7 @@ describe("设置 → CLI → 配置写入", () => {
 
   it("保存失败时把后端原因显示出来", async () => {
     stubFetch((method) =>
-      method === "PUT"
+      method === "POST"
         ? { status: 502, body: { error: "保存失败：crush server 不可达" } }
         : { body: { scope: 1, keys: ROWS } },
     );
