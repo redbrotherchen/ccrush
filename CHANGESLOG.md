@@ -3,7 +3,7 @@
 日期：2026-12-09
 产物：`ccrush_0.1.13_arm64_nosign.fpk`（33097094 字节）
 sha256：`04a88064aa038d5e76082f264146f12095c4e3ff9271041ecebc3fdaafed522f`
-设备：192.168.31.33（fnOS / arm64），已安装并运行于 `/vol3`
+设备：192.168.x.x（fnOS / arm64），已安装并运行于 `/vol3`
 
 本次横跨四个仓库目录的改动，按主题分述。
 
@@ -216,7 +216,7 @@ sha256：`04a88064aa038d5e76082f264146f12095c4e3ff9271041ecebc3fdaafed522f`
 - 后端：`go test ./...` **105 项全过**，`go vet ./...` 静默。
 - 前端：`useImStore` 15 项、`ImSettings` 9 项全过；`tsc --noEmit` 干净。
   全量 vitest 仍有既有失败（与本轮改动无关，已用 `git stash` 基线比对确认）。
-- 真机（192.168.31.33，0.1.14 未签名包）：
+- 真机（192.168.x.x，0.1.14 未签名包）：
   - 回调签名校验通过（HTTP 200）；
   - 入站消息 → `pending=1` + 会话建立 → agent 完成 → 回复成功投递到接收端，
     收到 `{"content":"PONG"}`；
@@ -1387,7 +1387,7 @@ ccrush 不影响进行中对话」，那是**错的**——会话不在 ccrush �
 
 日期：2026-12-23
 仓库：`crush-ui`（commit 45f762c）
-部署：新二进制已编译并替换 `/home/deepin/.local/bin/ccrush`，`ccrush.service` 已重启生效（PID 1736964）。尚未打包、未装机。
+部署：新二进制已编译并替换 `~/.local/bin/ccrush`，`ccrush.service` 已重启生效（PID 1736964）。尚未打包、未装机。
 
 ## 问题
 
@@ -1426,8 +1426,8 @@ ccrush 不影响进行中对话」，那是**错的**——会话不在 ccrush �
 
 ## 验证
 
-- `GOMODCACHE=/home/deepin/WorkBuddy/crush-deploy/.gomodcache GOCACHE=/home/deepin/WorkBuddy/crush-deploy/.gocache go test ./...` 全过；`go vet ./...` 无输出。
-- `go build -trimpath -ldflags '-s -w' -o /home/deepin/.local/bin/ccrush .` 编译成功（8.5 MB），重启 `ccrush.service`。
+- `GOMODCACHE=~/WorkBuddy/crush-deploy/.gomodcache GOCACHE=~/WorkBuddy/crush-deploy/.gocache go test ./...` 全过；`go vet ./...` 无输出。
+- `go build -trimpath -ldflags '-s -w' -o ~/.local/bin/ccrush .` 编译成功（8.5 MB），重启 `ccrush.service`。
 - 00:57:15～01:00:16 观察 3 分钟：`re-claim` 与 `tick session` 均为 0 条，`/api/health` 返回 200。
 
 ---
