@@ -1466,6 +1466,21 @@ ccrush 不影响进行中对话」，那是**错的**——会话不在 ccrush �
 - 未接入的 v1.2.0 新增端点：`/v1/projects`、`/v1/workspaces/{id}/files`、provider 用量/额度、
   服务端终端、prompt 队列、`/mcp/resources`、`/commands` 之外的 host 能力（如 `/sessions/{sid}/host`）。
 
+## 上游版本对照：v1.0.0 / v1.1.0 未收紧，变化发生在 v1.2.0
+
+逐 tag 核对 `internal/server/config.go`、`internal/backend/events.go` 与
+`internal/config/redact.go` 的结论（避免把 v1.2.0 的破坏性变更误记到更早版本）：
+
+| 版本 | `POST /config/set` | `GET /config` 的 `api_key` | provider 配置读写 |
+| --- | --- | --- | --- |
+| v1.0.0 | 任意 JSONPath，无白名单（`config.go:11` 直接 `SetConfigField`） | 返回明文（`backend/events.go:219` 直接 `Cfg.Config()`） | ccrush 原 `config/set` 写 `providers.<id>.*` + `config/provider-key` 写密钥，可用 |
+| v1.1.0 | 同上，无白名单 | 同上，明文 | 同上，可用 |
+| v1.2.0 / v1.2.1 | 5 键白名单，其余 403（commit `fb35022fd`「sec(server): keep credentials server-side in client/server mode (#4720)」，2026-12-17） | 全部 secrets 变 `"[redacted]"`（新增 `internal/config/redact.go`） | 必须按本文方案改为直接写配置文件 + SIGHUP 重载 |
+
+`config/provider-key` 端点在三个版本都存在；v1.2.1 相对 v1.2.0 只多了内置
+`cyberpunk` 主题，无 API 变化。因此旧版 ccrush 在 v1.0.0 / v1.1.0 上保存
+provider、切换模型一直正常，只有升到 v1.2.1 才触发白名单 403 与脱敏哨兵问题。
+
 ## 「设置 → CLI → 配置写入」白名单变更（重要）
 
 上游 `internal/server/config.go` 把 `POST /v1/workspaces/{id}/config/set` 收紧为 5 个 TUI 偏好键
