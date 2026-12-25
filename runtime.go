@@ -487,24 +487,14 @@ type configKeyKind struct {
 //     这里只保留 notifications，且限定枚举。
 //   - `auto_lsp` / `disable_lsp` / `debug` / `auto_summarize`：写入 200 但 GET
 //     不可见，说明当前版本不认这些字段名，全部不进白名单。
+//
+// 上游 v1.2.0 起 config/set 只放行 5 个 TUI 偏好键（其余 403），写作白名单
+// 与之一致并去掉对 Web 无效的 options.tui.active_theme；其余键只对读取开放。
 var writableConfigKeys = map[string]configKeyKind{
-	"options.request_timeout":           {Kind: "number"},
-	"options.max_background_jobs":       {Kind: "number"},
-	"options.tui.completions.max_depth": {Kind: "number"},
-	"options.tui.completions.max_items": {Kind: "number"},
-	"options.disable_metrics":           {Kind: "bool"},
-	"options.disable_default_providers": {Kind: "bool"},
-	"options.tui.compact_mode":          {Kind: "bool"},
-	"options.tui.transparent":           {Kind: "bool"},
-	"options.tui.mouse":                 {Kind: "bool"},
-	"options.tui.nerd_fonts":            {Kind: "bool"},
-	"options.data_directory":            {Kind: "string"},
-	"options.initialize_as":             {Kind: "string"},
-	"options.tui.scrollbar":             {Kind: "string", Choices: []string{"default", "always", "never"}},
-	"options.tui.exit_banner":           {Kind: "string", Choices: []string{"default", "compact", "none"}},
-	"options.tui.diff_mode":             {Kind: "string", Choices: []string{"unified", "split"}},
-	"options.attribution.trailer_style": {Kind: "string", Choices: []string{"none", "co-authored-by", "assisted-by"}},
-	"options.notifications":             {Kind: "string", Choices: []string{"auto", "native", "osc", "bell", "disabled"}},
+	"options.default_mode":    {Kind: "string", Choices: []string{"normal", "yolo", "sysadmin"}},
+	"options.notifications":   {Kind: "string", Choices: []string{"auto", "native", "osc", "bell", "disabled"}},
+	"options.tui.mouse":       {Kind: "bool"},
+	"options.tui.transparent": {Kind: "bool"},
 }
 
 // configKeyPayload 描述一个键的可写信息，供前端渲染表单。
@@ -559,9 +549,14 @@ func (a *app) handleRuntimeConfig(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(keys)
 		for _, k := range keys {
 			kind := writableConfigKeys[k]
+			val := lookupKey(cur, k)
+			// 未显式配置时给出与上游一致的默认值，表单不会显示成「未设置」。
+			if val == nil && k == "options.default_mode" {
+				val = "normal"
+			}
 			out.Keys = append(out.Keys, configKeyPayload{
 				Key: k, Kind: kind.Kind, Choices: kind.Choices,
-				Value: lookupKey(cur, k),
+				Value: val,
 			})
 		}
 		writeJSON(w, out)
@@ -579,22 +574,21 @@ func (a *app) handleRuntimeConfig(w http.ResponseWriter, r *http.Request) {
 			scope = *body.Scope
 		}
 		key := strings.TrimSpace(body.Key)
-		kind, ok := writableConfigKeys[key]
-		if !ok {
-			writeErr(w, "不支持写入的配置键："+key, http.StatusBadRequest)
-			return
-		}
-		if scope != crushapi.ScopeGlobal && scope != crushapi.ScopeWorkspace {
-			writeErr(w, "scope 只能是 0（全局）或 1（工作区）", http.StatusBadRequest)
-			return
-		}
-		// data_directory 只认全局层：上游对工作区级的这个键**照收不误**（200，
-		// 文件也真写进 .crush/crush.json），但启动时静默忽略。界面上于是表现成
-		// 「保存成功、重启还是老目录」。与其让用户去猜，不如在这里直接拒绝。
+		// v1.2.0 起上游只放行 5 个 TUI 偏好键；其余键（含 data_directory）
+		// 一律在入口拒绝，并给出与上游一致的受限说明。
 		if key == "options.data_directory" && scope == crushapi.ScopeWorkspace {
 			writeErr(w, "options.data_directory 只对全局配置生效：请切到「全局」再保存，"+
 				"保存后还要在「服务」里重载引擎（或重启应用）才会用新目录。"+
 				"工作区级写入会被 crush 静默忽略。", http.StatusBadRequest)
+			return
+		}
+		kind, ok := writableConfigKeys[key]
+		if !ok {
+			writeErr(w, "不支持写入的配置键（上游仅允许 5 个 TUI 偏好键）："+key, http.StatusBadRequest)
+			return
+		}
+		if scope != crushapi.ScopeGlobal && scope != crushapi.ScopeWorkspace {
+			writeErr(w, "scope 只能是 0（全局）或 1（工作区）", http.StatusBadRequest)
 			return
 		}
 		value, err := normalizeConfigValue(kind, body.Value)

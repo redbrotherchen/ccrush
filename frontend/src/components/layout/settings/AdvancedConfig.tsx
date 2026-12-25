@@ -35,6 +35,12 @@ type Scope = 0 | 1;
  * 行为，写错说明比不写更糟。
  */
 const KEY_LABEL: Record<string, { zh: string; en: string; descZh: string; descEn: string }> = {
+  "options.default_mode": {
+    zh: "默认启动模式",
+    en: "Default mode",
+    descZh: "新建工作区时 Crush 的初始模式：normal 每次请求审批；yolo 跳过审批但仍拒绝危险命令；sysadmin 跳过审批且放行危险命令。日常切换权限请用「设置 → CLI → 默认权限」。",
+    descEn: "Initial mode for new workspaces: normal asks for approval; yolo skips prompts but still refuses dangerous commands; sysadmin skips prompts and allows them. For day-to-day changes use Default permission above.",
+  },
   "options.request_timeout": {
     zh: "请求超时（秒）",
     en: "Request timeout (s)",
@@ -141,6 +147,9 @@ const KEY_LABEL: Record<string, { zh: string; en: string; descZh: string; descEn
 
 /** 枚举键的中文选项名。值本身是给 crush 的，标签给人看。 */
 const CHOICE_LABEL: Record<string, { zh: string; en: string }> = {
+  normal: { zh: "普通（每次确认）", en: "Normal (ask each time)" },
+  yolo: { zh: "Yolo（跳过审批，拒绝危险命令）", en: "Yolo (skip prompts, refuse dangerous)" },
+  sysadmin: { zh: "完全权限（跳过审批，放行一切）", en: "Sysadmin (skip prompts, allow all)" },
   default: { zh: "默认", en: "Default" },
   always: { zh: "总是显示", en: "Always" },
   never: { zh: "从不", en: "Never" },

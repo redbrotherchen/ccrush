@@ -19,6 +19,7 @@ package main
 // 前端期望的契约照搬 ccweb（同一套 React 面板），字段名不能改。
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -28,6 +29,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"ccrush/internal/crushapi"
 )
 
 type skillEntry struct {
@@ -230,6 +233,56 @@ func locateSkill(dirs []string, writeRoot, name string) (dir string, exists bool
 	return filepath.Join(writeRoot, name), false
 }
 
+// slashCommandEntries 把磁盘技能和上游自定义命令折成前端 `/` 菜单能用的
+// CommandInfo 列表（见 hub.go 的 session.snapshot）。
+//
+// 前端 `visibleCommands(init.commands, ...)` 在会话有 initialize 回包时**只信
+// init.commands**，不再读 /api/skills。后端必须把技能填进去，否则 `/` 菜单只剩
+// PINNED_COMMANDS 的 compact。
+//
+// 不带 builtin 字段：前端按「缺 builtin」判为技能，分段显示在「技能」一栏。
+// 自定义命令的 id 形如 `user:review` / `project:git:fix`，一并列出供点选；
+// 选中后前端会把 `/user:review ` 填进输入框，再由用户补全参数/正文。
+func slashCommandEntries(wsPath, wsID string, api *crushapi.Client, ctx context.Context) []map[string]any {
+	personal := listSkillsIn(skillPersonalRoots(), "personal")
+	project := listSkillsIn(skillProjectRoots(wsPath), "project")
+	seen := map[string]bool{}
+	out := []map[string]any{}
+	for _, entries := range [][]skillEntry{personal, project} {
+		for _, e := range entries {
+			if e.Invalid != "" || seen[e.Name] {
+				continue
+			}
+			seen[e.Name] = true
+			item := map[string]any{"name": e.Name}
+			if e.Description != "" {
+				item["description"] = e.Description
+			}
+			out = append(out, item)
+		}
+	}
+	if api != nil && wsID != "" {
+		if cmds, err := api.ListCustomCommands(ctx, wsID); err == nil {
+			for _, c := range cmds {
+				if c.ID == "" || seen[c.ID] {
+					continue
+				}
+				seen[c.ID] = true
+				item := map[string]any{"name": c.ID}
+				if len(c.Arguments) > 0 {
+					parts := make([]string, 0, len(c.Arguments))
+					for _, arg := range c.Arguments {
+						parts = append(parts, "$"+arg.ID)
+					}
+					item["argumentHint"] = strings.Join(parts, " ")
+				}
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
 // currentWorkspacePath 取当前工作区路径（project scope 用）。
 func (a *app) currentWorkspacePath(r *http.Request) string {
 	_, p, err := a.workspace(r.Context())
@@ -267,6 +320,25 @@ func (a *app) resolveSkillCwd(r *http.Request, cwd string) (string, error) {
 }
 
 // ---- handlers ----
+
+// handleCommands 转发上游 /v1/workspaces/{id}/commands（自定义命令的权威数据源）。
+func (a *app) handleCommands(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, "仅支持 GET", http.StatusMethodNotAllowed)
+		return
+	}
+	wsID, _, err := a.workspace(r.Context())
+	if err != nil {
+		writeErr(w, "读不到工作区："+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	cmds, err := a.crush.ListCustomCommands(r.Context(), wsID)
+	if err != nil {
+		writeErr(w, "读取自定义命令失败："+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, map[string]any{"commands": cmds})
+}
 
 func (a *app) handleSkillsList(w http.ResponseWriter, r *http.Request) {
 	personalDirs, personalRoot, err := a.skillRoots("personal", "")

@@ -28,7 +28,6 @@ const defaultTimeout = 15 * time.Second
 // can test errors.Is(err, ErrUnavailable).
 var ErrUnavailable = errors.New("crush server unavailable")
 
-
 // Client is a client for the crush server /v1 API.
 type Client struct {
 	baseURL string
@@ -287,13 +286,16 @@ func (c *Client) GetSession(ctx context.Context, wsID, sid string) (Session, err
 	return session, nil
 }
 
-// UpdateSession replaces the session with the given body (the full
-// proto.Session; GetSession first, then modify and PUT back). The updated
-// session is returned.
+// UpdateSession renames the session with the given body. crush v1.2.0 起
+// PUT /v1/workspaces/{id}/sessions/{sid} 只接受 {"title": "..."}，发送完整
+// Session 对象会被 400 拒绝(v1.1.0 及更早是「替换整个 Session」)。
 func (c *Client) UpdateSession(ctx context.Context, wsID string, sess Session) (Session, error) {
 	var updated Session
 	path := "/v1/workspaces/" + wsID + "/sessions/" + sess.ID
-	if err := c.do(ctx, http.MethodPut, path, sess, &updated, http.StatusOK); err != nil {
+	body := struct {
+		Title string `json:"title"`
+	}{Title: sess.Title}
+	if err := c.do(ctx, http.MethodPut, path, body, &updated, http.StatusOK); err != nil {
 		return Session{}, err
 	}
 	return updated, nil

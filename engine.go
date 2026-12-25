@@ -120,12 +120,12 @@ func resolveEngineBin(explicit string) (string, error) {
 type engineManager struct {
 	app *app
 
-	mu       sync.Mutex
-	bin      string
-	binErr   error
-	proc     *os.Process // 由本进程 spawn 的子进程；Wait 只对它有通知
-	pid      int
-	owned    bool
+	mu     sync.Mutex
+	bin    string
+	binErr error
+	proc   *os.Process // 由本进程 spawn 的子进程；Wait 只对它有通知
+	pid    int
+	owned  bool
 	// adopted 是「上一代 ccrush 留下的引擎」的 pid，>0 表示接管中。
 	//
 	// 它必须与 proc 分开：os.Process.Wait 只能对自己 spawn 的子进程用，对
@@ -343,6 +343,29 @@ func (m *engineManager) waitHealthy(ctx context.Context) error {
 		case <-time.After(engineHealthTick):
 		}
 	}
+}
+
+// ReloadConfig 向本机托管的 crush server 发 SIGHUP，让它重读磁盘配置。
+// v1.2.0 起 config/set 只放行 5 个 TUI 偏好键，ccrush 直接改全局配置里的
+// provider 表后，必须靠 SIGHUP 让已在运行的服务重载（见 internal/cmd/server.go
+// 的 awaitStop）。非托管引擎或没有 PID 时返回错误，由调用方提示用户重启引擎。
+func (m *engineManager) ReloadConfig() error {
+	pid := m.Pid()
+	if pid <= 0 {
+		// 引擎非本进程托管（例如外部 systemd 起的）：按 -crush-url 的端口
+		// 和二进制路径从 /proc 反查 PID，只向确认是本服务二进制的进程发信号。
+		_, port, ok := m.app.localEngineAddr()
+		if ok && m.bin != "" {
+			pid = findMarkedEngineOnPort(m.bin, port)
+		}
+	}
+	if pid <= 0 {
+		return errors.New("找不到可重载的引擎进程")
+	}
+	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
+		return fmt.Errorf("向引擎发送 SIGHUP 失败：%w", err)
+	}
+	return nil
 }
 
 // killChild 杀掉子进程但**不标记 stopping**，让 waitLoop 照常安排重启。
@@ -665,6 +688,43 @@ func findMarkedEngine(bin string) int {
 			continue
 		}
 		return pid
+	}
+	return 0
+}
+
+// findMarkedEngineOnPort 按 argv[0] 与 --host 端口反查引擎 PID（不要求
+// CCRUSH_MANAGED_ENGINE 标记，外部 systemd 起的引擎也能被 SIGHUP 重载）。
+func findMarkedEngineOnPort(bin string, port int) int {
+	if bin == "" || port <= 0 {
+		return 0
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	want := fmt.Sprintf("tcp://127.0.0.1:%d", port)
+	want2 := fmt.Sprintf("tcp://localhost:%d", port)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid := atoiOrZero(e.Name())
+		if pid <= 0 || pid == os.Getpid() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		args := strings.Split(string(raw), "\x00")
+		if len(args) == 0 || args[0] != bin {
+			continue
+		}
+		for _, arg := range args[1:] {
+			if arg == want || arg == want2 {
+				return pid
+			}
+		}
 	}
 	return 0
 }

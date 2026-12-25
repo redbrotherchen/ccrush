@@ -145,7 +145,7 @@ export function SettingsDrawer({
 export function AboutSettings() {
   const t = useT();
   const info = useAppStore((s) => s.info);
-  const version = info?.version ? `v${info.version}` : "";
+  const version = info?.version ?? "";
   return (
     <div className="mx-auto max-w-2xl space-y-7">
       <div className="flex items-start gap-3">

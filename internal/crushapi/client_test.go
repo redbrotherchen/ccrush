@@ -865,17 +865,10 @@ func TestUpdateSession(t *testing.T) {
 		if r.Method != http.MethodPut || r.URL.Path != want {
 			t.Errorf("got %s %s, want PUT %s", r.Method, r.URL.Path, want)
 		}
-		// PUT body = 完整 Session 对象(重命名前先 GET 全量再改 title 回传)。
+		// PUT body = 只含 title(crush v1.2.0 起 PUT 只接受 {"title": "..."})。
 		body := decodeBody(t, r)
-		if body["id"] != "s1" || body["title"] != "renamed" {
-			t.Errorf("request body = %v, want id s1 title renamed", body)
-		}
-		if body["prompt_tokens"] != float64(10) || body["completion_tokens"] != float64(20) {
-			t.Errorf("token fields wrong: %v", body)
-		}
-		todos, ok := body["todos"].([]any)
-		if !ok || len(todos) != 1 {
-			t.Errorf("todos = %v, want one todo preserved on PUT", body["todos"])
+		if len(body) != 1 || body["title"] != "renamed" {
+			t.Errorf("request body = %v, want only {\"title\":\"renamed\"}", body)
 		}
 		_, _ = w.Write([]byte(`{"id":"s1","title":"renamed","prompt_tokens":10,"completion_tokens":20}`))
 	}))

@@ -433,6 +433,8 @@ func (a *app) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/fs/stat", g(a.handleFsStat))
 	// 技能中心：读的是 crush 自己的加载路径（见 skills.go）
 	mux.HandleFunc("/api/skills", g(a.handleSkillsList))
+	// 自定义命令（/v1/workspaces/{id}/commands）：与技能一起进 `/` 菜单
+	mux.HandleFunc("/api/commands", g(a.handleCommands))
 	mux.HandleFunc("/api/skills/doc", g(a.handleSkillDoc))
 	mux.HandleFunc("/api/skills/import", g(a.handleSkillImport))
 	// 授权目录：目录浏览器 / 可写性探测 / 新建 / 撤销（见 fs_dirs_api.go）

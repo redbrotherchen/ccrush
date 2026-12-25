@@ -1432,6 +1432,80 @@ ccrush 不影响进行中对话」，那是**错的**——会话不在 ccrush �
 
 ---
 
+# 0.1.32 —— 升级内置 Crush 引擎至 v1.2.1、适配 /v1 协议、技能与自定义命令进 `/` 菜单
+
+日期：2026-12-25
+仓库：`crush-ui`（remote `git@github.com:redbrotherchen/ccrush.git`）
+产物：`ccrush_0.1.32_{arm64,x86_64}_{signed,nosign}.fpk`
+
+## 背景
+
+上游 Crush v1.2.0 / v1.2.1 新增 ACP 协议（编辑器侧 `crush acp`，ccrush 走 HTTP `/v1` 不需适配），
+同时收紧了 `/v1` API 并新增若干能力。本版把内置引擎从 v1.1.0 升到 v1.2.1，并做相应适配。
+
+## 协议适配与修复
+
+- `internal/events`：补齐 v1.2.0 新增事件常量（`shell_progress` / `prompt_queue_changed` /
+  `terminal` / `resync`），SSE 重连支持 `Last-Event-ID` 续传。
+- `internal/crushapi/client.go`、`rest.go`：`PUT /v1/workspaces/{id}/sessions/{sid}` 改为只发
+  `{"title": "..."}`（v1.2.0 起发送完整 Session 会 400）。
+- `hub.go`：`multiedit` 保留在自动放行白名单（v1.2.0 起已合并进 `edit`），兼容旧引擎。
+- `settings_llm.go`、`engine.go`、`internal/crushapi/configfile_{unix,other}.go`：
+  v1.2.0 起 `/config/set` 对 `providers.<id>.*` 返回 403，provider 保存改为按上游同款 flock +
+  原子写全局 `crush.json` + SIGHUP 重载引擎；`GET /config` 的 `api_key` 变成 `"[redacted]"`，
+  回读时不再把哨兵当真实密钥发出去。`config/provider-key` 仍可用，`config/refresh-oauth` 未接入。
+- `rest.go`：`/api/info` 的 `version` 从硬编码 `"crush-webui 0.1"` 改为构建期注入的
+  `main.ccrushVersion`（`crush-webui v0.1.32`），关于页去掉多余的 `v` 前缀；前端 `build.sh`
+  从 git tag 注入 `CCWEB_VERSION`。
+
+## 新功能
+
+- `/` 菜单显示技能与自定义命令：`skills.go` 的 `slashCommandEntries` 汇总磁盘技能与上游
+  `/v1/workspaces/{id}/commands`，`hub.go` 填入 `session.snapshot` 的 `init.commands`；
+  新增 `GET /api/commands` 转发上游自定义命令。
+- 未接入的 v1.2.0 新增端点：`/v1/projects`、`/v1/workspaces/{id}/files`、provider 用量/额度、
+  服务端终端、prompt 队列、`/mcp/resources`、`/commands` 之外的 host 能力（如 `/sessions/{sid}/host`）。
+
+## 「设置 → CLI → 配置写入」白名单变更（重要）
+
+上游 `internal/server/config.go` 把 `POST /v1/workspaces/{id}/config/set` 收紧为 5 个 TUI 偏好键
+白名单，其余键一律 403（防止通过 API 路由凭据或执行命令）。因此 `runtime.go` 的
+`writableConfigKeys` 由原来的 17 个键收敛为 4 个，并去掉对 Web 无效的 `options.tui.active_theme`：
+
+- **保留（3 个）**：`options.notifications`、`options.tui.mouse`、`options.tui.transparent`
+- **新增（1 个）**：`options.default_mode`（中文名「默认启动模式」，缺省 `normal`；
+  `yolo` 跳过审批但拒绝危险命令，`sysadmin` 跳过审批且放行一切；日常切换权限请用「默认权限」）
+- **本次取消/暂不显示的 14 个**（旧版本前端 `AdvancedConfig.tsx` 的 `KEY_LABEL` 仍保留中文说明，
+  若未来改为直接写配置文件 + SIGHUP 重载，可整批恢复）：
+
+| 键 | 中文名 | 说明 |
+| --- | --- | --- |
+| `options.request_timeout` | 请求超时（秒） | 模型请求空闲超时 |
+| `options.max_background_jobs` | 后台任务上限 | 并发后台 shell 数 |
+| `options.tui.completions.max_depth` | 补全深度 | 路径补全递归层数 / `ls` 工具深度 |
+| `options.tui.completions.max_items` | 补全条数 | 补全列表最大条数 |
+| `options.disable_metrics` | 关闭使用统计 | 停止上报匿名统计 |
+| `options.disable_default_providers` | 忽略内置模型提供商 | 只使用自定义 provider |
+| `options.tui.compact_mode` | 紧凑模式 | TUI 行距留白 |
+| `options.tui.nerd_fonts` | Nerd Font 图标 | 强制开关图标字形 |
+| `options.data_directory` | 数据目录 | 会话与配置存放位置（仅全局生效，需重载引擎） |
+| `options.initialize_as` | 初始化文件名 | `crush init` 生成的上下文文件名 |
+| `options.tui.scrollbar` | 滚动条 | 聊天区滚动条策略 |
+| `options.tui.exit_banner` | 退出横幅 | 退出 TUI 横幅样式 |
+| `options.tui.diff_mode` | Diff 模式 | 并排 / 上下对比 |
+| `options.attribution.trailer_style` | 提交署名风格 | 生成提交信息的署名行 |
+
+这 14 个键在 v1.2.1 上经 `/v1/config/set` 保存会 403，故从界面撤下，避免「点保存才报错」。
+另外 `options.tui.active_theme`（TUI 主题名）对 Web 无效，未纳入白名单。
+
+## 验证
+
+- `go test ./...`、`go vet ./...` 全过；前端 `tsc --noEmit` 与相关 vitest 用例全过。
+- 本地起真实 `crush v1.2.1` + ccrush 端到端验证 provider 保存落盘、`/api/info` 版本输出。
+- `ccrush-fpk-build/selftest.sh` arm64 生命周期 25/25 通过；双架构签名包解包核对引擎版本 v1.2.1。
+
+---
+
 # 待调研（未做）—— 右侧栏打开文本文档（md / txt / json / config / conf）的预览/编辑
 
 日期：2026-12-23　状态：**只做了可行性调查，未实施**（用户明确「暂时不做了」）

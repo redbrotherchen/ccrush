@@ -29,6 +29,10 @@ const (
 	EventConfigChanged          = "config_changed"
 	EventSkillsEvent            = "skills_event"
 	EventUpdateAvailable        = "update_available"
+	EventShellProgress          = "shell_progress"
+	EventPromptQueueChanged     = "prompt_queue_changed"
+	EventTerminal               = "terminal"
+	EventResync                 = "resync"
 )
 
 // Event 是 crush 事件流的一个外层信封。Payload 为内层 JSON 原样字节,不在此
@@ -52,7 +56,7 @@ func Subscribe(ctx context.Context, crushURL, wsID string) (<-chan Event, error)
 	streamURL := strings.TrimRight(crushURL, "/") + "/v1/workspaces/" + url.PathEscape(wsID) + "/events?client_id=" + clientID
 
 	hc := &http.Client{Timeout: 0}
-	resp, err := dial(ctx, hc, streamURL)
+	resp, err := dial(ctx, hc, streamURL, "")
 	if err != nil {
 		return nil, fmt.Errorf("connect to events stream: %w", err)
 	}
@@ -66,20 +70,27 @@ func Subscribe(ctx context.Context, crushURL, wsID string) (<-chan Event, error)
 	return ch, nil
 }
 
-// dial 向 streamURL 发起 GET;请求绑定 ctx,ctx 取消时立即中断。
-func dial(ctx context.Context, hc *http.Client, streamURL string) (*http.Response, error) {
+// dial 向 streamURL 发起 GET,带上上一次收到的 SSE 事件 ID 以支持断线续传;
+// 请求绑定 ctx,ctx 取消时立即中断。
+func dial(ctx context.Context, hc *http.Client, streamURL, lastEventID string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
 		return nil, err
+	}
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
 	}
 	return hc.Do(req)
 }
 
 // readLoop 消费 SSE 连接并把事件发到 ch;连接断开后按退避重连,直到 ctx 取消。
+// 重连时带上最后收到的事件 ID(crush v1.2.0 起支持 Last-Event-ID 续传),
+// 避免旧版「断线即丢事件」的问题。
 func readLoop(ctx context.Context, hc *http.Client, streamURL string, resp *http.Response, ch chan<- Event) {
 	defer close(ch)
 
 	backoff := time.Second
+	lastEventID := ""
 	for {
 		if resp == nil {
 			if !wait(ctx, backoff) {
@@ -88,7 +99,7 @@ func readLoop(ctx context.Context, hc *http.Client, streamURL string, resp *http
 			backoff = nextBackoff(backoff)
 
 			var err error
-			resp, err = dial(ctx, hc, streamURL)
+			resp, err = dial(ctx, hc, streamURL, lastEventID)
 			if err != nil {
 				resp = nil
 				continue
@@ -101,7 +112,7 @@ func readLoop(ctx context.Context, hc *http.Client, streamURL string, resp *http
 			backoff = time.Second
 		}
 
-		stream(ctx, resp, ch)
+		lastEventID = stream(ctx, resp, ch, lastEventID)
 		resp.Body.Close()
 		resp = nil
 		if ctx.Err() != nil {
@@ -111,13 +122,14 @@ func readLoop(ctx context.Context, hc *http.Client, streamURL string, resp *http
 }
 
 // stream 读取一个 SSE 连接上的所有帧并发送到 ch,直到连接断开或 ctx 取消。
-func stream(ctx context.Context, resp *http.Response, ch chan<- Event) {
+// 返回本次连接最后收到的事件 ID(包括心跳帧的 ID),供重连续传使用。
+func stream(ctx context.Context, resp *http.Response, ch chan<- Event, lastEventID string) string {
 	reader := bufio.NewReader(resp.Body)
 	var dataLines []string
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			return
+			return lastEventID
 		}
 		line = strings.TrimRight(line, "\r\n")
 		switch {
@@ -135,12 +147,14 @@ func stream(ctx context.Context, resp *http.Response, ch chan<- Event) {
 			select {
 			case ch <- ev:
 			case <-ctx.Done():
-				return
+				return lastEventID
 			}
+		case strings.HasPrefix(line, "id:"):
+			lastEventID = strings.TrimSpace(line[len("id:"):])
 		case strings.HasPrefix(line, "data:"):
 			dataLines = append(dataLines, strings.TrimSpace(line[len("data:"):]))
 		default:
-			// 忽略 event:/id:/retry:/注释行等其他 SSE 行
+			// 忽略 event:/retry:/注释行等其他 SSE 行
 		}
 	}
 }

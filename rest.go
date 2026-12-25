@@ -18,6 +18,15 @@ import (
 
 var startedAt = time.Now()
 
+// ccrushVersion is the release tag injected at build time via -ldflags
+// "-X main.ccrushVersion=v0.1.32". Fallback matches our tag scheme so a plain
+// `go build` still reports a meaningful version in the About page.
+var ccrushVersion = "v0.1.32"
+
+func versionString() string {
+	return strings.TrimSpace(ccrushVersion)
+}
+
 // ---- 基础 ----
 
 func (a *app) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -33,7 +42,7 @@ func (a *app) handleInfo(w http.ResponseWriter, r *http.Request) {
 		root = home
 	}
 	info := map[string]any{
-		"version":            "crush-webui 0.1",
+		"version":            "crush-webui " + versionString(),
 		"base_url":           "",
 		"claude_bin":         "crush",
 		"claude_version":     "crush",
@@ -221,7 +230,7 @@ func (a *app) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		if err := a.applyProviders(ctx, wsID, *body.Providers); err != nil {
+		if err := a.redoApplyProviders(ctx, wsID, *body.Providers); err != nil {
 			writeErr(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -831,15 +840,14 @@ func (a *app) patchConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Title != nil {
-		sess, err := a.crush.GetSession(ctx, wsID, body.ID)
-		if err == nil {
-			sess.Title = *body.Title
-			if _, err := a.crush.UpdateSession(ctx, wsID, sess); err != nil {
-				writeErr(w, "改名失败："+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			a.hub.broadcastSys("conversation.title", map[string]string{"id": body.ID, "title": *body.Title})
+		if _, err := a.crush.UpdateSession(ctx, wsID, crushapi.Session{
+			ID:    body.ID,
+			Title: *body.Title,
+		}); err != nil {
+			writeErr(w, "改名失败："+err.Error(), http.StatusInternalServerError)
+			return
 		}
+		a.hub.broadcastSys("conversation.title", map[string]string{"id": body.ID, "title": *body.Title})
 	}
 	if body.Pinned != nil || body.Archived != nil {
 		a.mu.Lock()

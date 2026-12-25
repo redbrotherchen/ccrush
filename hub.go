@@ -93,9 +93,9 @@ type sessState struct {
 	// 会话可能在别的工作区里，用错 wsID 会 404。
 	eventWsID string
 	timers    map[string]*time.Timer
-	busy     bool
-	seeded   bool
-	pumped   bool
+	busy      bool
+	seeded    bool
+	pumped    bool
 	// beat 记每个工具上一次心跳里的秒数，用来按秒节流（轮询 700ms 一拍，
 	// 不节流的话同一秒会重发一次）。会话空闲时清空。
 	beat map[string]int
@@ -195,7 +195,7 @@ var bashTools = map[string]bool{
 var autoApproveTools = map[string]bool{
 	"write":     true,
 	"edit":      true,
-	"multiedit": true,
+	"multiedit": true, // crush <1.2.0 的批量编辑工具，1.2.0 起合并进 edit
 	// crush 上游文件写入类工具的不同命名（不同版本/不同工具集叫法不同）。
 	"apply_patch":   true,
 	"patch":         true,
@@ -905,7 +905,7 @@ func (s *sessState) sendSnapshot(c *wsConn) {
 	init := map[string]any{
 		"claude_code_version":     "crush",
 		"current_permission_mode": mode,
-		"commands":                []any{},
+		"commands":                slashCommandEntries(wsPath, wsID, a.crush, ctx),
 		"output_style":            "",
 		"models":                  []any{},
 	}

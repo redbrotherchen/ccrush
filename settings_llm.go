@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -31,6 +33,9 @@ import (
 // 404，所以它必须由用户可见、可改。
 
 const (
+	// redactedValue 是上游 crush v1.2.0 起在 GET /config 中替换所有密钥的哨兵值
+	// (internal/oauth/token.go: RedactedValue)。回读判断不能把它当真实密钥。
+	redactedValue = "[redacted]"
 	// llmProbeTimeout 是拉模型目录 / 验证单模型的整体上限。
 	llmProbeTimeout = 15 * time.Second
 	// llmReadLimit 是响应读取上限。模型目录可能很大（单模型带 description
@@ -113,6 +118,9 @@ func parseLLMProviders(cfg map[string]any) []llmProvider {
 			continue
 		}
 		key := asString(m["api_key"])
+		if key == redactedValue {
+			key = ""
+		}
 		auth := "x-api-key"
 		if strings.HasPrefix(key, "Bearer ") {
 			// crush 对 Anthropic 协议的这一条是有意义的：带前缀时它把整串
@@ -370,14 +378,188 @@ type providerPatch struct {
 	ModelMeta map[string]llmModelSpec `json:"model_meta"`
 }
 
-// applyProviders 用提交上来的数组整体替换 provider 表。
+// redoApplyProviders 是 v1.2.0+ 的 provider 写入路径。
 //
-// 三步且顺序固定：
-//  1. 先写新增/更新的字段（失败即停，已写的部分如实回报）；
-//  2. 再删掉这一版里消失的 provider —— 反向顺序会让「写成功一半就失败」
-//     更难收拾；
-//  3. 最后 UpdateAgent，让 coordinator 重建模型实例。少了这一步 GET /agent
-//     会一直报旧模型，直到下一轮 run 才认。
+// 上游把 config/set 收紧成 5 个 TUI 偏好键白名单后，providers.<id>.* 全部
+// 返回 403，只能直接改 crush 自己的全局配置文件（~/.local/share/crush/crush.json，
+// 由 CRUSH_GLOBAL_DATA / XDG_DATA_HOME / HOME 决定）。该文件用 <path>.lock
+// 做进程间互斥，写盘后向托管引擎发 SIGHUP 重载（与上游 config/set 的
+// atomicWrite + autoReload 等价）。
+func (a *app) redoApplyProviders(ctx context.Context, wsID string, patches []providerPatch) error {
+	path, err := globalCrushConfigPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("创建配置目录失败：%w", err)
+	}
+	unlock, err := crushapi.LockConfigFile(ctx, path)
+	if err != nil {
+		return fmt.Errorf("锁定配置文件失败：%w", err)
+	}
+	defer unlock()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("读取配置失败：%w", err)
+		}
+		data = []byte("{}")
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		data = []byte("{}")
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("配置文件不是合法 JSON：%w", err)
+	}
+	raw, _ := cfg["providers"].(map[string]any)
+	if raw == nil {
+		raw = map[string]any{}
+		cfg["providers"] = raw
+	}
+
+	existingModels := map[string]map[string]map[string]any{}
+	for id, entry := range raw {
+		m, _ := entry.(map[string]any)
+		byModel := map[string]map[string]any{}
+		if models, ok := m["models"].([]any); ok {
+			for _, item := range models {
+				mm, _ := item.(map[string]any)
+				if mid := asString(mm["id"]); mid != "" {
+					if _, dup := byModel[mid]; !dup {
+						byModel[mid] = mm
+					}
+				}
+			}
+		}
+		existingModels[id] = byModel
+	}
+
+	seen := map[string]bool{}
+	for _, p := range patches {
+		id := strings.TrimSpace(p.ID)
+		if !providerIDPattern.MatchString(id) {
+			return fmt.Errorf("提供商 ID「%s」只能用字母、数字、下划线和中划线，且不能以符号开头", id)
+		}
+		if seen[id] {
+			return fmt.Errorf("提供商 ID「%s」重复", id)
+		}
+		seen[id] = true
+		if strings.TrimSpace(p.BaseURL) == "" {
+			return fmt.Errorf("提供商「%s」缺少 Base URL", id)
+		}
+		if len(p.Models) == 0 {
+			return fmt.Errorf("提供商「%s」还没有任何模型，至少添加一个", id)
+		}
+
+		apiType := normalizeAPIType(p.APIType)
+		if apiType == "" {
+			apiType = "completions"
+		}
+		models := make([]any, 0, len(p.Models))
+		for _, mid := range p.Models {
+			mid = strings.TrimSpace(mid)
+			if mid == "" {
+				continue
+			}
+			models = append(models, modelConfigFromSpec(mid, p.ModelMeta[mid], existingModels[id][mid]))
+		}
+		m, _ := raw[id].(map[string]any)
+		if m == nil {
+			m = map[string]any{"id": id}
+		}
+		m["id"] = id
+		m["name"] = firstNonEmpty(strings.TrimSpace(p.Name), id)
+		m["base_url"] = strings.TrimSpace(p.BaseURL)
+		m["type"] = apiType
+		m["discover_models"] = false
+		m["models"] = models
+		delete(m, "disable")
+
+		key := strings.TrimSpace(p.APIKey)
+		if key != "" {
+			stored := key
+			if apiType == "messages" && p.Auth == "bearer" {
+				stored = "Bearer " + key
+			}
+			m["api_key"] = stored
+			// v1.2.0 起「一个 provider 只能有 key 或 login 之一」。
+			delete(m, "oauth")
+			delete(m, "chatgpt_models")
+			delete(m, "grok_models")
+		} else if p.ClearKey {
+			delete(m, "api_key")
+		}
+		raw[id] = m
+	}
+
+	for id := range raw {
+		if !seen[id] {
+			delete(raw, id)
+		}
+	}
+
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化配置失败：%w", err)
+	}
+	if err := crushapi.AtomicWriteFile(path, out, 0o600); err != nil {
+		return fmt.Errorf("写入配置失败：%w", err)
+	}
+	// 锁释放后立刻让引擎重载；SIGHUP 会重读磁盘并重建 agent 的模型配置。
+	// 重载是异步的，轮询 /agent 就绪再让上层切模型，避免紧接着的 config/model
+	// 撞上「coder agent configuration is missing」。
+	if err := a.engine.ReloadConfig(); err != nil {
+		return fmt.Errorf("配置已保存，但重载失败（重启 crush server 后生效）：%w", err)
+	}
+	if err := a.waitAgentReady(ctx, wsID, 5*time.Second); err != nil {
+		// SIGHUP 至少已把新配置同步到磁盘和服务端；未就绪时让用户重载引擎即可，
+		// 不要把「保存成功」误报成「保存失败」。
+		log.Printf("provider 配置已保存，但 agent 尚未就绪：%v", err)
+	}
+	return nil
+}
+
+// waitAgentReady 等 SIGHUP 重载把工作区的 agent 重新建好。
+func (a *app) waitAgentReady(ctx context.Context, wsID string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		info, err := a.crush.GetAgentInfo(ctx, wsID)
+		if err == nil {
+			if info.IsReady {
+				return nil
+			}
+			lastErr = errors.New("agent 尚未就绪")
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func globalCrushConfigPath() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("CRUSH_GLOBAL_DATA")); v != "" {
+		return filepath.Join(v, "crush.json"), nil
+	}
+	if v := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); v != "" {
+		return filepath.Join(v, "crush", "crush.json"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("取不到 HOME：%w", err)
+	}
+	return filepath.Join(home, ".local", "share", "crush", "crush.json"), nil
+}
+
 func (a *app) applyProviders(ctx context.Context, wsID string, patches []providerPatch) error {
 	if len(patches) == 0 {
 		return fmt.Errorf("至少要保留一个提供商")
@@ -567,6 +749,11 @@ func (a *app) resolveRef(ctx context.Context, wsID string, ref providerRef) (res
 		}
 		if out.apiKey == "" {
 			key := asString(raw["api_key"])
+			if key == redactedValue {
+				// 上游只回脱敏哨兵，拿不到真实密钥：留空让探测走只读目录，
+				// 绝不能把 "[redacted]" 当密钥发给上游 API。
+				key = ""
+			}
 			if strings.HasPrefix(key, "Bearer ") {
 				out.apiKey = strings.TrimSpace(strings.TrimPrefix(key, "Bearer "))
 				if out.auth == "" {

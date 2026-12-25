@@ -22,10 +22,12 @@ if [ ! -x "$HERE/node_modules/.bin/vite" ]; then
 fi
 
 echo "==> 类型检查"
-"$HERE/node_modules/.bin/tsc" --noEmit
+(cd "$HERE" && "$HERE/node_modules/.bin/tsc" --noEmit)
 
 echo "==> 构建"
-(cd "$HERE" && "$HERE/node_modules/.bin/vite" build)
+# 版本号取我们自己排的 tag（ccrush 仓库最新 tag），与 /api/info 的关于页版本一致。
+VERSION="$(git -C "$HERE/.." describe --tags --abbrev=0 2>/dev/null || echo "v0.1.32")"
+(cd "$HERE" && CCWEB_VERSION="$VERSION" "$HERE/node_modules/.bin/vite" build)
 
 echo "==> 同步 dist → web"
 rm -rf "$WEB"/*

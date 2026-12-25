@@ -54,6 +54,45 @@ func TestParseLLMProvidersDedupesModels(t *testing.T) {
 	}
 }
 
+// crush v1.2.0 起 GET /config 把所有密钥替换为 "[redacted]"。回读必须把它
+// 当「未回传真实密钥」，而不是把哨兵当密钥去发探测请求。
+func TestParseLLMProvidersIgnoresRedactedKey(t *testing.T) {
+	cfg := map[string]any{
+		"providers": map[string]any{
+			"p1": map[string]any{
+				"id":       "p1",
+				"base_url": "http://x/v1",
+				"type":     "completions",
+				"api_key":  redactedValue,
+				"models":   []any{map[string]any{"id": "m1"}},
+			},
+		},
+	}
+	p := parseLLMProviders(cfg)[0]
+	if p.APIKeySet || p.APIKeyMask != "" {
+		t.Fatalf("redacted key must not be treated as a real key: set=%v mask=%q", p.APIKeySet, p.APIKeyMask)
+	}
+}
+
+func TestResolveRefIgnoresRedactedKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/workspaces/ws1/config" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"providers":{"p1":{"base_url":"http://x/v1","type":"completions","api_key":"[redacted]"}}}`))
+	}))
+	defer srv.Close()
+
+	a := &app{crush: crushapi.New(srv.URL)}
+	got, err := a.resolveRef(context.Background(), "ws1", providerRef{ProviderID: "p1"})
+	if err != nil {
+		t.Fatalf("resolveRef: %v", err)
+	}
+	if got.apiKey != "" {
+		t.Fatalf("apiKey = %q, want empty for redacted config", got.apiKey)
+	}
+}
+
 // ensureAgentApplied 的核心契约：全新工作区（没有 agent）时 update 会 500
 // `agent configuration is missing`，这时必须自动 init 再 update 一次，
 // 而不是把「保存配置失败」甩给用户——配置其实早就落盘了。

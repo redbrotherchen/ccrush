@@ -39,6 +39,10 @@ func TestEventTypeConstants(t *testing.T) {
 		{"EventConfigChanged", EventConfigChanged, "config_changed"},
 		{"EventSkillsEvent", EventSkillsEvent, "skills_event"},
 		{"EventUpdateAvailable", EventUpdateAvailable, "update_available"},
+		{"EventShellProgress", EventShellProgress, "shell_progress"},
+		{"EventPromptQueueChanged", EventPromptQueueChanged, "prompt_queue_changed"},
+		{"EventTerminal", EventTerminal, "terminal"},
+		{"EventResync", EventResync, "resync"},
 	}
 	for _, c := range cases {
 		if c.got != c.want {
@@ -67,6 +71,12 @@ func holdUpstream(t *testing.T) chan struct{} {
 // sseWrite 以 SSE 帧格式写一帧并 flush。
 func sseWrite(w http.ResponseWriter, frame string) {
 	fmt.Fprint(w, "data: "+frame+"\n\n")
+	http.NewResponseController(w).Flush()
+}
+
+// sseWriteWithID 写带 id: 行的 SSE 帧并 flush(crush v1.2.0 起事件带 ID)。
+func sseWriteWithID(w http.ResponseWriter, id, frame string) {
+	fmt.Fprintf(w, "id: %s\ndata: %s\n\n", id, frame)
 	http.NewResponseController(w).Flush()
 }
 
@@ -222,6 +232,55 @@ func TestSubscribeReconnects(t *testing.T) {
 	}
 	if n := conns.Load(); n != 2 {
 		t.Errorf("连接数 = %d,期望 2(断线后重连)", n)
+	}
+}
+
+// TestSubscribeResumesWithLastEventID 断言重连时带上最后收到的 SSE 事件 ID,
+// 以便 crush v1.2.0 起的服务端补发断线期间的事件。
+func TestSubscribeResumesWithLastEventID(t *testing.T) {
+	t.Parallel()
+	var (
+		mu        sync.Mutex
+		seenIDs   []string
+		clientIDs []string
+	)
+	var hold chan struct{}
+	srv := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenIDs = append(seenIDs, r.Header.Get("Last-Event-ID"))
+		clientIDs = append(clientIDs, r.URL.Query().Get("client_id"))
+		mu.Unlock()
+		if len(seenIDs) == 1 {
+			sseWriteWithID(w, "3f9a1c07b2e4-42", `{"type":"message","payload":{}}`)
+			return
+		}
+		sseWriteWithID(w, "3f9a1c07b2e4-43", `{"type":"session","payload":{}}`)
+		<-hold
+	})
+	hold = holdUpstream(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, err := Subscribe(ctx, srv.URL, "w1")
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	ev1 := readEvent(t, ch, 3*time.Second)
+	if ev1.Type != EventMessage {
+		t.Errorf("ev1.Type = %q, want %q", ev1.Type, EventMessage)
+	}
+	ev2 := readEvent(t, ch, 10*time.Second)
+	if ev2.Type != EventSession {
+		t.Errorf("ev2.Type = %q, want %q", ev2.Type, EventSession)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenIDs) != 2 || seenIDs[0] != "" || seenIDs[1] != "3f9a1c07b2e4-42" {
+		t.Errorf("Last-Event-ID = %v, want [\"\", \"3f9a1c07b2e4-42\"]", seenIDs)
+	}
+	if len(clientIDs) != 2 || clientIDs[0] == "" || clientIDs[0] != clientIDs[1] {
+		t.Errorf("client_id 应在重连时保持一致: %v", clientIDs)
 	}
 }
 
