@@ -5,13 +5,13 @@ import { useAppStore } from "../../store/useAppStore";
 
 describe("AboutSettings", () => {
   beforeEach(() => {
-    useAppStore.setState({ info: { version: "crush-webui v0.1.32" } as never });
+    useAppStore.setState({ info: { version: "crush-webui v0.1.33" } as never });
   });
 
   it("一句话介绍特性并显示版本", () => {
     render(<AboutSettings />);
     expect(screen.getByText("Crush WebUI")).toBeInTheDocument();
-    expect(screen.getByText("crush-webui v0.1.32")).toBeInTheDocument();
+    expect(screen.getByText("crush-webui v0.1.33")).toBeInTheDocument();
     expect(screen.getByText(/可视化 Web 控制台/)).toBeInTheDocument();
     // 运行形态那句已经删掉，关于页只讲特性。
     expect(screen.queryByText(/unix socket/)).toBeNull();

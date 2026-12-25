@@ -550,7 +550,13 @@ func (a *app) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	full := filepath.Join(a.webDir, clean)
 	if st, err := os.Stat(full); err == nil && !st.IsDir() {
-		if strings.HasPrefix(clean, "assets/") {
+		if clean == "index.html" {
+			// 入口 HTML 绝不能缓存：文件名是固定的，一缓存就会让 iframe 里
+			// 的旧页面继续引用已被清理的旧哈希 chunk（表现为静态资源 404）。
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+			w.Header().Set("Pragma", "no-cache")
+			w.Header().Set("Expires", "0")
+		} else if strings.HasPrefix(clean, "assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
 		http.ServeFile(w, r, full)
@@ -561,6 +567,8 @@ func (a *app) handleStatic(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "frontend not built: "+index, http.StatusNotFound)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
 	http.ServeFile(w, r, index)
 }

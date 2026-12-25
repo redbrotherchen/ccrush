@@ -23,7 +23,7 @@ import type { Locale } from "./i18n";
  * `workspaceEdit` / `readOnly` 是本项目新增的组合档（见 backend 的
  * manager.ModeWorkspaceEdit / ModeReadOnly），不是 claude 原生的权限模式。
  */
-export const SANDBOX_PERMISSION_MODES = ["readOnly", "workspaceEdit", "bypassPermissions"] as const;
+export const SANDBOX_PERMISSION_MODES = ["workspaceEdit", "readOnly", "bypassPermissions"] as const;
 
 /**
  * 沙箱关闭时可选的档位。
@@ -119,18 +119,21 @@ export function resolvePermissionMode(mode: string | undefined, sandboxEnabled: 
   const modes = permissionModesFor(sandboxEnabled);
   if (mode && modes.includes(mode)) return mode;
   if (mode === PLAN_PERMISSION_MODE) return mode;
-  return defaultPermissionMode(sandboxEnabled);
+  const preferred = defaultPermissionMode(sandboxEnabled);
+  // 默认档位不在当前集合里（沙箱关时那套没有 workspaceEdit）时回落到该集合首项
+  // （default），绝不能返回一个 Select 显示不出来的值。
+  return modes.includes(preferred) ? preferred : modes[0];
 }
 
 /**
  * 每一套档位的**默认值**：新装、或者刚切换沙箱开关时落到哪一档。
  *
  * 不是「列表第一项」——那会把「仅查看」当默认，新对话一开就不能改文件。
- * 沙箱开着时默认「工作区内修改」（这正是加沙箱的用意：工作区内别问），
- * 关掉时退回 CLI 原生的 `default`（每步都问）。
+ * 默认「工作区内修改」（这正是沙箱的用意：工作区内别问），无论沙箱依赖是否可用；
+ * 沙箱不可用时页面会常驻提示，让用户知道这一档实际会逐条审批。
  */
-export function defaultPermissionMode(sandboxEnabled: boolean): string {
-  return sandboxEnabled ? "workspaceEdit" : "default";
+export function defaultPermissionMode(_sandboxEnabled: boolean): string {
+  return "workspaceEdit";
 }
 
 /** 组合档 → CLI 原生档（与后端 `session.ClaudePermissionMode` 同一张表）。 */

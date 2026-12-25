@@ -19,9 +19,9 @@ import (
 var startedAt = time.Now()
 
 // ccrushVersion is the release tag injected at build time via -ldflags
-// "-X main.ccrushVersion=v0.1.32". Fallback matches our tag scheme so a plain
+// "-X main.ccrushVersion=v0.1.33". Fallback matches our tag scheme so a plain
 // `go build` still reports a meaningful version in the About page.
-var ccrushVersion = "v0.1.32"
+var ccrushVersion = "v0.1.33"
 
 func versionString() string {
 	return strings.TrimSpace(ccrushVersion)

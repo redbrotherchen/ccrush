@@ -81,11 +81,11 @@ describe("权限档位随沙箱开关切换", () => {
     expect(NATIVE_PERMISSION_MODES).not.toContain("readOnly");
   });
 
-  it("当前档位不在本套集合里时回落到**本套的默认值**，不是列表第一项", () => {
-    // 用户关掉沙箱，默认值仍停在「工作区内修改」——下拉不能显示一个列表里没有的项。
-    // 落点是「默认模式」而不是列表第一项：把「仅查看」当默认，新对话一开就写不了文件。
+  it("默认档位是工作区内修改；当前档位不在本套集合里时回落到本套默认值", () => {
+    // 默认「工作区内修改」（沙箱关时那一套集合没有它，回落到该集合的「默认模式」）：
+    // 落点不能是列表第一项「仅查看」，否则新对话一开就写不了文件。
     expect(defaultPermissionMode(true)).toBe("workspaceEdit");
-    expect(defaultPermissionMode(false)).toBe("default");
+    expect(defaultPermissionMode(false)).toBe("workspaceEdit");
     expect(resolvePermissionMode("workspaceEdit", false)).toBe("default");
     expect(resolvePermissionMode("default", true)).toBe("workspaceEdit");
     expect(resolvePermissionMode("", true)).toBe("workspaceEdit");
@@ -144,15 +144,12 @@ describe("沙箱档位要「开关 + 依赖」都成立", () => {
   });
 });
 
-describe("沙箱开关切换时默认权限跟着变", () => {
-  // 两套档位里的默认值不是同一个名字：开 → workspaceEdit，关 → default。
-  // 只改开关不改默认的话，关掉沙箱后默认权限里躺着 workspaceEdit——它不在那一套里。
-  it("开时默认工作区内修改，关时默认默认模式", () => {
+describe("默认权限恒为工作区内修改", () => {
+  it("无论沙箱开关如何，默认档位都是 workspaceEdit", () => {
     expect(defaultPermissionMode(true)).toBe("workspaceEdit");
-    expect(defaultPermissionMode(false)).toBe("default");
-    // 两个默认值都必须在各自的集合里，否则下拉只能显示一个回落值。
+    expect(defaultPermissionMode(false)).toBe("workspaceEdit");
     expect(SANDBOX_PERMISSION_MODES).toContain(defaultPermissionMode(true));
-    expect(NATIVE_PERMISSION_MODES).toContain(defaultPermissionMode(false));
+    expect(SANDBOX_PERMISSION_MODES[0]).toBe("workspaceEdit");
   });
 });
 
