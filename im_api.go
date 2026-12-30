@@ -1,10 +1,10 @@
 // IM 相关的 HTTP 端点。
 //
-//   GET  /api/im/status   桥接状态（渠道、是否可回复、在途轮次、错误）
-//   POST /api/im/start    启动桥接
-//   POST /api/im/stop     停止桥接
-//   POST /api/im/reload   按当前 .security.json 重建渠道（保存凭据后调用）
-//   *    /api/im/hook/{channel}  各渠道的事件回调入口
+//	GET  /api/im/status   桥接状态（渠道、是否可回复、在途轮次、错误）
+//	POST /api/im/start    启动桥接
+//	POST /api/im/stop     停止桥接
+//	POST /api/im/reload   按当前 .security.json 重建渠道（保存凭据后调用）
+//	*    /api/im/hook/{channel}  各渠道的事件回调入口
 //
 // 回调入口是 `/api/im/hook/{channel}` 而不是 `/api/im/{channel}`：后者会和
 // status/start/stop/reload 抢同一个前缀，得在 handler 里做特判。分开更清楚，
@@ -78,6 +78,13 @@ func (a *app) handleIMHook(w http.ResponseWriter, r *http.Request) {
 	h := a.im.Handler(name)
 	if h == nil {
 		writeErr(w, "该渠道未启用", http.StatusNotFound)
+		return
+	}
+	// 桥停止时，HTTP 回调渠道也不再接收/处理消息（长连接渠道已由
+	// imBridge.accept 拦住）。不然界面显示「已停止」而平台仍在推消息进来。
+	// 用 4xx 而不是 5xx：IM 平台对 5xx 会重试，而「桥已停止」是确定性状态。
+	if !a.im.Running() {
+		writeErr(w, "消息桥未运行", http.StatusConflict)
 		return
 	}
 	h(w, r)

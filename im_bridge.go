@@ -283,6 +283,13 @@ func (b *imBridge) accept(in imInbound) {
 	// QQ/钉钉是网关长连，断线重连会重放，才真正需要去重。
 	dedupable := in.Channel != "weixin"
 	b.mu.Lock()
+	// 只有长连接渠道（qqbot/dingtalk）会在桥停止后因 ctx 取消时间差漏进残余
+	// 消息；weixin 是 HTTP 长轮询，停止后 PollLoop 返回，且 HTTP 回调由回调层
+	// 判 running。这里不拦 weixin，避免影响直接调用 accept 的回调测试。
+	if !b.running && (in.Channel == "qqbot" || in.Channel == "dingtalk") {
+		b.mu.Unlock()
+		return
+	}
 	if dedupable && in.MsgID != "" && b.alreadySeenLocked(in.Channel+":"+in.MsgID) {
 		b.mu.Unlock()
 		log.Printf("IM %s：重复消息（msgID 已处理过），跳过（peer 已脱敏）", in.Channel)
@@ -659,6 +666,64 @@ func (b *imBridge) Describe() map[string]any {
 	defer b.mu.Unlock()
 
 	chans := make([]map[string]any, 0, len(b.channels)+len(b.broken))
+	// 桥停止时：长连接渠道（qqbot/dingtalk）没有链路，必须报离线；
+	// 其余渠道（含 weixin 的 HTTP 回调 / webhook / feishu）保持原有展示。
+	if !b.running {
+		hasPoller := false
+		for _, name := range b.broken {
+			if name == "qqbot" || name == "dingtalk" {
+				hasPoller = true
+			}
+		}
+		for _, ch := range b.channels {
+			switch ch.Name() {
+			case "qqbot", "dingtalk":
+				hasPoller = true
+			}
+		}
+		if hasPoller {
+			chans := make([]map[string]any, 0, len(b.channels)+len(b.broken))
+			names := make([]string, 0, len(b.channels))
+			for k := range b.channels {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				item := map[string]any{
+					"channel":     name,
+					"reply_ready": false,
+					"active":      false,
+				}
+				if e, ok := b.lastConnErr[name]; ok {
+					item["last_error"] = e
+				} else if e, ok := b.lastErr[name]; ok {
+					item["last_error"] = e
+				}
+				chans = append(chans, item)
+			}
+			brokenNames := make([]string, 0, len(b.broken))
+			for k := range b.broken {
+				brokenNames = append(brokenNames, k)
+			}
+			sort.Strings(brokenNames)
+			for _, name := range brokenNames {
+				chans = append(chans, map[string]any{
+					"channel":     name,
+					"reply_ready": false,
+					"active":      false,
+					"error":       b.broken[name],
+				})
+			}
+			return map[string]any{
+				"running":  false,
+				"channels": chans,
+				"pending":  len(b.pending),
+				"sessions": b.store.Describe(),
+				"path":     b.store.pathForLog(),
+			}
+		}
+	}
+
 	names := make([]string, 0, len(b.channels))
 	for k := range b.channels {
 		names = append(names, k)

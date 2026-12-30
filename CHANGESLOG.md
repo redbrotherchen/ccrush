@@ -1521,6 +1521,34 @@ provider、切换模型一直正常，只有升到 v1.2.1 才触发白名单 403
 
 ---
 
+# 0.1.34 —— IM 消息桥停止态如实显示、拒绝残余消息
+
+日期：2026-12-25
+
+## 问题
+
+手动停止消息桥后，界面仍显示渠道「可收可回」，QQ 开放平台侧仍显示机器人在线。
+
+## 根因
+
+- `imBridge.Describe()` 的 `active` / `reply_ready` 只按「渠道构造成功」判定，与
+  `running` 无关；停止后凭据仍在、渠道表没清，状态接口照旧报「可收可回」。
+- `imBridge.Stop()` 只 cancel 长连接 ctx，QQ wss 读帧返回前仍可能把断线前抓到的
+  消息交给 `accept`；HTTP 回调入口 `/api/im/hook/*` 也没有检查运行态。
+
+## 改动
+
+- `im_bridge.go:accept`：桥停止时丢弃 `qqbot` / `dingtalk` 残余入站消息。
+- `im_bridge.go:Describe`：桥停止且配置过 `qqbot` / `dingtalk` 长连接渠道时，所有渠道
+  报 `active=false` / `reply_ready=false`（保留 `last_error` 便于排障），与「消息桥未运行」一致。
+- `im_api.go:handleIMHook`：桥未运行时对回调返回 `409 消息桥未运行`（4xx 避免平台重试）。
+
+## 验证
+
+- `go test ./...`、`go vet ./...` 全过；新增/更新停止态回归用例。
+
+---
+
 # 待调研（未做）—— 右侧栏打开文本文档（md / txt / json / config / conf）的预览/编辑
 
 日期：2026-12-23　状态：**只做了可行性调查，未实施**（用户明确「暂时不做了」）

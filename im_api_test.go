@@ -2,9 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"os"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -125,6 +125,7 @@ func TestHandleIMHookDispatches(t *testing.T) {
 	fake := &recordingChannel{name: "webhook", replies: make(chan string, 1)}
 	a.im.mu.Lock()
 	a.im.channels["webhook"] = fake
+	a.im.running = true
 	a.im.mu.Unlock()
 
 	body := `{"sender":"peer-1","content":"你好"}`
@@ -144,6 +145,7 @@ func TestHandleIMHookCaseInsensitive(t *testing.T) {
 	fake := &recordingChannel{name: "webhook", replies: make(chan string, 1)}
 	a.im.mu.Lock()
 	a.im.channels["webhook"] = fake
+	a.im.running = true
 	a.im.mu.Unlock()
 
 	rec := httptest.NewRecorder()
